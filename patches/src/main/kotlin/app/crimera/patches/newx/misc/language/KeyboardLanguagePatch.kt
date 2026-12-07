@@ -49,7 +49,7 @@ val keyboardLanguagePatch =
         description = "Stops the touch keyboard from switching language when you change X's in-app " +
             "language. X still translates its own screens; only the keyboard's language hint is " +
             "suppressed, so it stays on your system/last-used language.",
-        default = false,
+        default = true,
     ) {
         unsupportedOnMount(default = false)
         compatibleWith(COMPATIBILITY_NEW_X)
