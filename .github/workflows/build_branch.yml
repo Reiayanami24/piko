@@ -27,7 +27,6 @@ jobs:
 
       - name: Build with Gradle
         env:
-          GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew clean buildAndroid
 
