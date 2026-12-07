@@ -23,9 +23,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-
-      - name: Cache Gradle
-        uses: burrunan/gradle-cache-action@v3
+          cache: 'gradle'
 
       - name: Build with Gradle
         env:
