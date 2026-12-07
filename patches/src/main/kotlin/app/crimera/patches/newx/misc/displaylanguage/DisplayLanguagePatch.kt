@@ -12,12 +12,15 @@ import app.crimera.patches.newx.utils.unsupportedOnMount
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.stringOption
 import app.morphe.patcher.util.getReference
+import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 /**
@@ -39,6 +42,22 @@ private object AttachBaseContextLocaleFingerprint : Fingerprint(
     filters = listOf(
         methodCall(definingClass = "Landroid/content/res/Configuration;", name = "setLocale"),
         methodCall(name = "createConfigurationContext"),
+    ),
+)
+
+/**
+ * Compose copies the app locale into `EditorInfo.hintLocales` when building a text field's input
+ * connection (exactly one such write in the app). That hint is what makes the keyboard follow the
+ * app language, so it is dropped: the keyboard then keeps the system/last-used language.
+ */
+private object ComposeImeHintLocalesFingerprint : Fingerprint(
+    returnType = "V",
+    filters = listOf(
+        fieldAccess(
+            opcode = Opcode.IPUT_OBJECT,
+            definingClass = "Landroid/view/inputmethod/EditorInfo;",
+            name = "hintLocales",
+        ),
     ),
 )
 
@@ -64,6 +83,12 @@ val displayLanguagePatch =
         )
 
         execute {
+            // Always stop Compose text fields from hinting the keyboard with the app locale.
+            // The fingerprint anchors on the single iput-object to EditorInfo.hintLocales.
+            ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty().forEach { match ->
+                match.method.replaceInstruction(match.instructionMatches.first().index, "nop")
+            }
+
             val tag = displayLanguage?.trim().orEmpty()
             if (tag.isEmpty()) return@execute
 
