@@ -3,21 +3,32 @@ on:
   push:
     branches:
       - 'claude/**'
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-      - name: Build with Gradle
+      - name: Build and release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew clean buildAndroid
-      - uses: actions/upload-artifact@v7
-        with:
-          name: patches-bundle
-          path: patches/build/libs/*.mpp
-          if-no-files-found: error
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${REF_NAME}" "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" src
+          cd src
+          export JAVA_HOME="${JAVA_HOME_17_X64}"
+          java -version
+          chmod +x gradlew
+          ./gradlew --no-daemon clean buildAndroid
+          echo "=== built artifacts ==="
+          ls -la patches/build/libs/
+          TAG="branch-${REF_NAME//\//-}"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" patches/build/libs/*.mpp \
+            --prerelease \
+            --title "Build: ${REF_NAME}" \
+            --notes "Automated build of ${REF_NAME} at ${SHA}. Add the .mpp as a patch source in your manager." \
+            --target "${SHA}"
