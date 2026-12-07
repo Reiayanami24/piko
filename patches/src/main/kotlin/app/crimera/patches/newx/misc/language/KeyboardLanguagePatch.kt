@@ -13,24 +13,39 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.fieldAccess
+import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
 import com.android.tools.smali.dexlib2.Opcode
 
 /**
- * New X is a Jetpack Compose app. Every Compose text field, when it builds the input connection
- * for the keyboard, copies the app's current locale into `EditorInfo.hintLocales`:
+ * New X follows the in-app language with the touch keyboard through two channels, both removed here:
  *
- *     androidx/compose/foundation/text/input/internal/<obf>;->H(Landroid/view/inputmethod/EditorInfo; ...)V
- *         iput-object vLocaleList, vEditorInfo, Landroid/view/inputmethod/EditorInfo;->hintLocales:Landroid/os/LocaleList;
+ * 1) Android system per-app language. When X's App-language picker applies a locale, AppCompat
+ *    registers it with the OS via `LocaleManager.setApplicationLocales(...)`. Gboard reads that
+ *    per-app locale and switches. There is exactly one call to the framework setter in the app
+ *    (AppCompat's API33 wrapper). X still translates its own UI without it, because X applies the
+ *    locale to its own resources via `createConfigurationContext` in `attachBaseContext` (both
+ *    `MainActivity` and AppCompat do this), driven by X's own ApplicationLocalesStore — not by the
+ *    OS locale. So dropping the OS registration frees the keyboard while the UI still translates.
  *
- * Android forwards that hint to the keyboard (Gboard etc.), which then switches its language to
- * match X's in-app language. There is exactly one such write in the whole app.
+ * 2) Compose text fields copy the app locale into `EditorInfo.hintLocales` when building the input
+ *    connection (one write in Compose's text-input internals). That is also dropped so Compose
+ *    fields do not hint the keyboard either.
  *
- * Removing the write leaves `hintLocales` unset, so the keyboard keeps the system/last-used
- * language regardless of X's in-app language. Translation is unaffected: the UI is translated
- * from the app's resource configuration, not from this IME hint.
+ * `android:localeConfig` and the language picker are left untouched, so you can still change the
+ * app language normally.
  */
+private object LocaleManagerSetFingerprint : Fingerprint(
+    returnType = "V",
+    filters = listOf(
+        methodCall(
+            definingClass = "Landroid/app/LocaleManager;",
+            name = "setApplicationLocales",
+        ),
+    ),
+)
+
 private object ComposeImeHintLocalesFingerprint : Fingerprint(
     returnType = "V",
     filters = listOf(
@@ -47,8 +62,8 @@ val keyboardLanguagePatch =
     patch(
         name = "NewX: Keep keyboard independent of app language",
         description = "Stops the touch keyboard from switching language when you change X's in-app " +
-            "language. X still translates its own screens; only the keyboard's language hint is " +
-            "suppressed, so it stays on your system/last-used language.",
+            "language. X still translates its own screens; the app just no longer tells Android or " +
+            "the keyboard which language to use, so the keyboard stays on your system/last-used one.",
         default = true,
     ) {
         unsupportedOnMount(default = false)
@@ -56,20 +71,25 @@ val keyboardLanguagePatch =
         category("NewX patches")
 
         execute {
-            val match =
+            // 1) Do not register the chosen locale with the OS (keyboard follows via this).
+            val localeManagerCall =
+                requireExactlyOne(
+                    "NewX LocaleManager.setApplicationLocales call",
+                    LocaleManagerSetFingerprint.matchAllOrNull().orEmpty(),
+                ) { "${it.classDef.type}->${it.method.name}" }
+            val setterIndex = localeManagerCall.instructionMatches.first().index
+            localeManagerCall.method.replaceInstruction(setterIndex, "nop")
+
+            // 2) Do not hint Compose text fields' input connections with the app locale.
+            val hintWrite =
                 requireExactlyOne(
                     "NewX Compose EditorInfo.hintLocales write",
                     ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty(),
                 ) { "${it.classDef.type}->${it.method.name}" }
-
-            val index = match.instructionMatches.first().index
-            val instruction = match.method.getInstruction(index)
-            if (instruction.opcode != Opcode.IPUT_OBJECT) {
-                throw PatchException(
-                    "NewX hintLocales write is not iput-object: ${instruction.opcode}",
-                )
+            val hintIndex = hintWrite.instructionMatches.first().index
+            if (hintWrite.method.getInstruction(hintIndex).opcode != Opcode.IPUT_OBJECT) {
+                throw PatchException("NewX hintLocales write is not iput-object")
             }
-            // Drop the hint write; the computed LocaleList is simply discarded.
-            match.method.replaceInstruction(index, "nop")
+            hintWrite.method.replaceInstruction(hintIndex, "nop")
         }
     }
