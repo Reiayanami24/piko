@@ -1,0 +1,102 @@
+/*
+ * Copyright (C) 2026 piko <https://github.com/crimera/piko>
+ *
+ * See the included NOTICE file for GPLv3 §7(b) terms that apply to this code.
+ */
+
+package app.crimera.patches.newx.misc.displaylanguage
+
+import app.crimera.patches.common.requireExactlyOne
+import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
+import app.crimera.patches.newx.utils.unsupportedOnMount
+import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.instructions
+import app.morphe.patcher.methodCall
+import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.stringOption
+import app.morphe.patcher.util.getReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+
+/**
+ * Gives New X its own in-app display language, independent of Android's per-app language.
+ *
+ * `MainActivity.attachBaseContext` reads the display locale from an obfuscated locale source
+ * (`com.x.android.z0.b()Ljava/util/Locale;`); if it is non-null, X applies it to its own resources
+ * via `createConfigurationContext` (so the UI is translated) — without using Android's per-app
+ * language. The touch keyboard follows Android's per-app language, not this, so forcing this source
+ * to return a chosen locale translates X while leaving the keyboard on the system language.
+ *
+ * Usage: set the "Display language" option to a BCP-47 tag (e.g. `ja`), and leave Android's
+ * per-app "App language" for X on *System default*.
+ */
+private object AttachBaseContextLocaleFingerprint : Fingerprint(
+    name = "attachBaseContext",
+    parameters = listOf("Landroid/content/Context;"),
+    returnType = "V",
+    filters = listOf(
+        methodCall(definingClass = "Landroid/content/res/Configuration;", name = "setLocale"),
+        methodCall(name = "createConfigurationContext"),
+    ),
+)
+
+@Suppress("unused")
+val displayLanguagePatch =
+    patch(
+        name = "NewX: In-app display language",
+        description = "Sets X's display language on its own, so the touch keyboard does not follow " +
+            "it. Enter a BCP-47 language tag (e.g. \"ja\", \"en\", \"es\"); leave blank to disable. " +
+            "Keep Android's per-app \"App language\" for X on System default.",
+        default = true,
+    ) {
+        unsupportedOnMount(default = false)
+        compatibleWith(COMPATIBILITY_NEW_X)
+        category("NewX patches")
+
+        val displayLanguage by stringOption(
+            key = "displayLanguage",
+            default = "",
+            title = "Display language (BCP-47 tag)",
+            description = "e.g. ja, en, es. Leave blank to not override X's display language.",
+            required = false,
+        )
+
+        execute {
+            val tag = displayLanguage?.trim().orEmpty()
+            if (tag.isEmpty()) return@execute
+
+            val attachBaseContext =
+                requireExactlyOne(
+                    "NewX attachBaseContext locale applier",
+                    AttachBaseContextLocaleFingerprint.matchAllOrNull().orEmpty(),
+                ) { "${it.classDef.type}->${it.method.name}" }
+
+            // The no-argument Locale-returning call whose result is applied to the configuration.
+            val localeSource =
+                attachBaseContext.method.instructions.firstNotNullOfOrNull { instruction ->
+                    instruction.getReference<MethodReference>()?.takeIf { reference ->
+                        reference.returnType == "Ljava/util/Locale;" && reference.parameterTypes.isEmpty()
+                    }
+                } ?: throw PatchException("NewX display-locale source call not found in attachBaseContext")
+
+            val localeMethod =
+                mutableClassDefBy(localeSource.definingClass).methods.firstOrNull { method ->
+                    method.name == localeSource.name &&
+                        method.parameterTypes.isEmpty() &&
+                        method.returnType == "Ljava/util/Locale;"
+                } ?: throw PatchException("NewX display-locale source method not resolvable: $localeSource")
+
+            // Return the chosen locale unconditionally; X applies it through its own code path.
+            localeMethod.addInstructions(
+                0,
+                """
+                    const-string v0, "$tag"
+                    invoke-static {v0}, Ljava/util/Locale;->forLanguageTag(Ljava/lang/String;)Ljava/util/Locale;
+                    move-result-object v0
+                    return-object v0
+                """,
+            )
+        }
+    }
