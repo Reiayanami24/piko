@@ -11,75 +11,44 @@ import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
 import app.crimera.patches.newx.utils.unsupportedOnMount
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
-import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.fieldAccess
-import app.morphe.patcher.literal
-import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
-import app.morphe.patcher.patch.document
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.util.getReference
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.reference.MethodReference
-import org.w3c.dom.Element
 
 /**
- * The thin AppCompat wrapper around the framework per-app-locale setter:
+ * New X is a Jetpack Compose app. Every Compose text field, when it builds the input connection
+ * for the keyboard, copies the app's current locale into `EditorInfo.hintLocales`:
  *
- *     Landroidx/appcompat/app/<obf>;->b(Ljava/lang/Object;Landroid/os/LocaleList;)V
- *         Landroid/app/LocaleManager;->setApplicationLocales(Landroid/os/LocaleList;)V
+ *     androidx/compose/foundation/text/input/internal/<obf>;->H(Landroid/view/inputmethod/EditorInfo; ...)V
+ *         iput-object vLocaleList, vEditorInfo, Landroid/view/inputmethod/EditorInfo;->hintLocales:Landroid/os/LocaleList;
  *
- * It is the only method in the app that calls the framework setter, so it uniquely identifies
- * AppCompat's "push the chosen locale to the OS" path.
+ * Android forwards that hint to the keyboard (Gboard etc.), which then switches its language to
+ * match X's in-app language. There is exactly one such write in the whole app.
+ *
+ * Removing the write leaves `hintLocales` unset, so the keyboard keeps the system/last-used
+ * language regardless of X's in-app language. Translation is unaffected: the UI is translated
+ * from the app's resource configuration, not from this IME hint.
  */
-private object LocaleManagerSetWrapperFingerprint : Fingerprint(
-    returnType = "V",
-    filters = listOf(
-        methodCall(
-            definingClass = "Landroid/app/LocaleManager;",
-            name = "setApplicationLocales",
-        ),
-    ),
-)
-
-/**
- * AppCompat's per-app-locale sync (`AppCompatDelegate`'s API33 branch). Two sibling methods read
- * `Build.VERSION.SDK_INT`, compare it to 33, and call `LocaleList.toLanguageTags()`:
- *
- *  - one applies the locale to the OS (calls the setter wrapper above) — the keyboard driver,
- *  - one applies the locale to the app's own resources (does not) — keeps the UI translated.
- *
- * We match both, then keep only the one that invokes the setter wrapper.
- */
-private object AppCompatLocaleSyncFingerprint : Fingerprint(
+private object ComposeImeHintLocalesFingerprint : Fingerprint(
     returnType = "V",
     filters = listOf(
         fieldAccess(
-            opcode = Opcode.SGET,
-            definingClass = "Landroid/os/Build\$VERSION;",
-            name = "SDK_INT",
-        ),
-        literal(33),
-        methodCall(
-            definingClass = "Landroid/os/LocaleList;",
-            name = "toLanguageTags",
-            returnType = "Ljava/lang/String;",
+            opcode = Opcode.IPUT_OBJECT,
+            definingClass = "Landroid/view/inputmethod/EditorInfo;",
+            name = "hintLocales",
         ),
     ),
 )
-
-private fun MethodReference.descriptor(): String =
-    "$definingClass->$name(${parameterTypes.joinToString("")})$returnType"
 
 @Suppress("unused")
 val keyboardLanguagePatch =
     patch(
         name = "NewX: Keep keyboard independent of app language",
         description = "Stops the touch keyboard from switching language when you change X's in-app " +
-            "language. X applies your chosen language to its own screens only, instead of registering " +
-            "it with Android as a per-app language (which is what makes the keyboard follow).",
+            "language. X still translates its own screens; only the keyboard's language hint is " +
+            "suppressed, so it stays on your system/last-used language.",
         default = false,
     ) {
         unsupportedOnMount(default = false)
@@ -87,47 +56,20 @@ val keyboardLanguagePatch =
         category("NewX patches")
 
         execute {
-            // 1) Drop the per-app-language declaration so Android no longer treats X as a
-            //    per-app-language app at all.
-            document("AndroidManifest.xml").use { manifest ->
-                val application = manifest.getElementsByTagName("application").item(0) as Element
-                application.removeAttribute("android:localeConfig")
-            }
-
-            // 2) Resolve the unique AppCompat wrapper that calls the framework setter.
-            val wrapper =
+            val match =
                 requireExactlyOne(
-                    "NewX LocaleManager.setApplicationLocales wrapper",
-                    LocaleManagerSetWrapperFingerprint.matchAllOrNull().orEmpty(),
-                ) { "${it.classDef.type}->${it.method.name}" }
-            val wrapperDescriptor =
-                "${wrapper.classDef.type}->${wrapper.method.name}" +
-                    "(${wrapper.method.parameterTypes.joinToString("")})${wrapper.method.returnType}"
-
-            // 3) Of the SDK_INT/33/toLanguageTags methods, keep only the one that pushes to the OS.
-            val gateCandidates =
-                AppCompatLocaleSyncFingerprint.matchAllOrNull().orEmpty().filter { candidate ->
-                    candidate.method.instructions.any { instruction ->
-                        instruction.getReference<MethodReference>()?.descriptor() == wrapperDescriptor
-                    }
-                }
-            val gate =
-                requireExactlyOne(
-                    "NewX AppCompat per-app locale OS-sync gate",
-                    gateCandidates,
+                    "NewX Compose EditorInfo.hintLocales write",
+                    ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty(),
                 ) { "${it.classDef.type}->${it.method.name}" }
 
-            // 4) Force the `SDK_INT < 33` guard to always take the in-app (compat) branch by
-            //    replacing the compared constant (33) with a value no SDK level reaches, so the
-            //    framework setter is never called. The UI still translates via the sibling method.
-            val constIndex = gate.instructionMatches[1].index
-            val constInstruction = gate.method.getInstruction(constIndex)
-            if (constInstruction.opcode != Opcode.CONST_16) {
+            val index = match.instructionMatches.first().index
+            val instruction = match.method.getInstruction(index)
+            if (instruction.opcode != Opcode.IPUT_OBJECT) {
                 throw PatchException(
-                    "NewX per-app locale gate constant is not const/16: ${constInstruction.opcode}",
+                    "NewX hintLocales write is not iput-object: ${instruction.opcode}",
                 )
             }
-            val register = (constInstruction as OneRegisterInstruction).registerA
-            gate.method.replaceInstruction(constIndex, "const/16 v$register, 0x7fff")
+            // Drop the hint write; the computed LocaleList is simply discarded.
+            match.method.replaceInstruction(index, "nop")
         }
     }
