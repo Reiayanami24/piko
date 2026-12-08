@@ -6,31 +6,40 @@
 
 package app.crimera.patches.newx.misc.tabletnav
 
+import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
 import app.crimera.patches.newx.utils.unsupportedOnMount
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.util.returnEarly
 
 /**
  * On tablets / wide screens New X uses a "large screen" layout: the primary navigation becomes a
- * vertical side rail (and side columns appear) instead of the phone bottom navigation bar.
+ * vertical side rail instead of the phone bottom navigation bar.
  *
- * Whether the large-screen layout is used comes from `com.x.compose.core.e1`, X's central
- * "is large screen" helper. It derives a boolean from the window width size class, e.g.:
+ * Whether that layout is used is decided from the window's size class. New X computes the window
+ * size class in exactly one place — `com.x.compose.core.m.O(Context)` — from the real window
+ * metrics (`androidx.window.layout` bounds → width/height dp → a breakpoint class). This single
+ * method feeds both the Compose layer (`e1`) *and* the component/state layer
+ * (`com.x.android.main.o` and the orientation listener) that actually drives the navigation layout,
+ * which is why patching the Compose-only accessors did nothing.
  *
- *     e1.b(Composer): windowSizeClass.widthDp >= 480 -> true   // large screen
- *
- * and exposes it through the boolean accessors `b`, `d`, `f` (all `(Composer)Z`). Every adaptive
- * layout decision, including the nav rail vs bottom bar gate in the landing layout, reads one of
- * these. Forcing them all to return false makes X treat the window as a phone, so the bottom
+ * Forcing it to return the smallest class (`WindowSizeClass(0, 0)`, the same compact value the
+ * method itself uses as its fallback) makes X treat the window as a phone everywhere, so the bottom
  * navigation bar is used on tablets, the way old X did.
  */
-private object IsLargeScreenFingerprint : Fingerprint(
-    definingClass = "Lcom/x/compose/core/e1;",
-    returnType = "Z",
-    parameters = listOf("Landroidx/compose/runtime/Composer;"),
+private object WindowSizeClassComputeFingerprint : Fingerprint(
+    returnType = "Landroidx/window/core/layout/a;",
+    parameters = listOf("Landroid/content/Context;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Landroidx/window/layout/m;",
+            name = "a",
+            parameters = listOf("Landroid/content/Context;"),
+        ),
+        methodCall(definingClass = "Landroid/graphics/Rect;", name = "width"),
+    ),
 )
 
 @Suppress("unused")
@@ -38,8 +47,8 @@ val tabletBottomNavPatch =
     patch(
         name = "NewX: Force bottom navigation bar on tablets",
         description = "Uses the phone layout (bottom navigation bar) on tablets instead of the " +
-            "large-screen side navigation, the way old X did. Forces X's \"is large screen\" " +
-            "checks to report a compact (phone) window.",
+            "large-screen side navigation, the way old X did. Forces X's window size class to " +
+            "compact so the whole app lays out as a phone.",
         default = true,
     ) {
         unsupportedOnMount(default = false)
@@ -47,10 +56,21 @@ val tabletBottomNavPatch =
         category("NewX patches")
 
         execute {
-            val matches = IsLargeScreenFingerprint.matchAllOrNull().orEmpty()
-            if (matches.isEmpty()) {
-                throw PatchException("NewX \"is large screen\" accessors not found (com.x.compose.core.e1)")
-            }
-            matches.forEach { it.method.returnEarly(false) }
+            val compute =
+                requireExactlyOne(
+                    "NewX window size class computation",
+                    WindowSizeClassComputeFingerprint.matchAllOrNull().orEmpty(),
+                ) { "${it.classDef.type}->${it.method.name}" }
+
+            // Return WindowSizeClass(0, 0) (the compact fallback) unconditionally.
+            compute.method.addInstructions(
+                0,
+                """
+                    new-instance v0, Landroidx/window/core/layout/a;
+                    const/4 v1, 0x0
+                    invoke-direct {v0, v1, v1}, Landroidx/window/core/layout/a;-><init>(II)V
+                    return-object v0
+                """,
+            )
         }
     }
