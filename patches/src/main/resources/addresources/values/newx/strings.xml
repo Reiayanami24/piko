@@ -164,6 +164,8 @@
     <string name="piko_newx_compact_media_5_4">Tall (5:4)</string>
     <string name="piko_newx_compact_media_4_3">Standard (4:3)</string>
     <string name="piko_newx_compact_media_3_2">Short (3:2)</string>
+    <string name="piko_newx_profile_likes_tab_title">Profile Likes tab</string>
+    <string name="piko_newx_profile_likes_tab_summary">Restores the Likes tab on your own profile (New X moved it into the History menu). Your likes stay private to you. Restart X after changing.</string>
     <string name="piko_newx_hide_premium_upsell_title">Hide premium upsell</string>
     <string name="piko_newx_hide_premium_upsell_summary">Hides the premium upgrade chip from the home top bar</string>
     <string name="piko_newx_group_theme_title">Theme</string>
