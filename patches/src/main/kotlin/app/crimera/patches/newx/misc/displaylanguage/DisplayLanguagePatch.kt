@@ -61,6 +61,23 @@ private object ComposeImeHintLocalesFingerprint : Fingerprint(
     ),
 )
 
+/**
+ * On startup X syncs its display language to Android's per-app language via AppCompat's wrapper
+ * around `LocaleManager.setApplicationLocales(...)`. That OS registration is what makes the keyboard
+ * follow again after a restart (even with the Android App-language set to System default). There is
+ * exactly one call to the framework setter in the app; nop it so X never registers an OS per-app
+ * locale. X's own UI still translates via createConfigurationContext, independent of this.
+ */
+private object LocaleManagerSetFingerprint : Fingerprint(
+    returnType = "V",
+    filters = listOf(
+        methodCall(
+            definingClass = "Landroid/app/LocaleManager;",
+            name = "setApplicationLocales",
+        ),
+    ),
+)
+
 @Suppress("unused")
 val displayLanguagePatch =
     patch(
@@ -86,6 +103,12 @@ val displayLanguagePatch =
             // Always stop Compose text fields from hinting the keyboard with the app locale.
             // The fingerprint anchors on the single iput-object to EditorInfo.hintLocales.
             ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty().forEach { match ->
+                match.method.replaceInstruction(match.instructionMatches.first().index, "nop")
+            }
+
+            // Always stop X from registering its language with Android's per-app language on startup,
+            // which is what makes the keyboard follow again after a restart.
+            LocaleManagerSetFingerprint.matchAllOrNull().orEmpty().forEach { match ->
                 match.method.replaceInstruction(match.instructionMatches.first().index, "nop")
             }
 
