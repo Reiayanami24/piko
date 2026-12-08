@@ -29,36 +29,38 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 
 private const val EXTENSION_DESCRIPTOR = "Lapp/morphe/extension/newx/misc/CompactMedia;"
 
+private const val ASPECT_SOURCE_CLASS = "Lcom/x/models/media/b;"
+private const val ASPECT_SOURCE_NAME = "a"
+
 /**
  * Caps how tall New X renders timeline media (images, GIFs, videos).
  *
  * New X's feed redesign lets timeline media show uncropped up to a 3:4 portrait ratio (an aspect
- * ratio, width / height, of 0.75), so tall media dominates the feed. The media's display aspect
- * ratio comes from `com.x.models.media.b.a()F` (width / height).
+ * ratio, width / height, of 0.75), so tall media dominates the feed, the profile grid and search.
+ * The media's display aspect ratio comes from `com.x.models.media.b.a()F` (width / height), which is
+ * read by every post-rendering composable in `com.x.urt.items.post.*`:
+ * - `...post.media.c0.a` builds the image layout bounds (search / explore).
+ * - `...post.n1.b` builds the media container (home / profile, including inline video).
+ * - `...post.x6.invoke` sizes post media.
  *
- * Two surfaces read that ratio:
- * - The home / post feed: `com.x.urt.items.post.media.c0.a(...)` reads `b.a()` and uses it to build
- *   the media layout bounds (`com.x.urt.items.post.media.b0`) that the per-type renderers draw.
- * - Inline quote tweets, DMs and articles: `com.x.ui.common.media.o1.k(...)` returns
- *   `Pair<Float aspectRatio, Boolean>`.
- *
- * In both the final aspect-ratio float is routed through {@code CompactMedia.clamp(F)F}, which raises
- * it to the minimum chosen in Piko settings (Appearance → Compact timeline media) so portrait media
- * is shorter. "Off" returns the value unchanged (stock behaviour); landscape media is never affected.
+ * Every `b.a()` read in that package is routed through {@code CompactMedia.clamp(F)F}, which raises
+ * the ratio to the minimum chosen in Piko settings (Appearance → Compact timeline media) so portrait
+ * media is shorter. Inline quote tweets / DMs go through `com.x.ui.common.media.o1.k`, whose final
+ * aspect-ratio float is clamped too. "Off" returns the value unchanged (stock behaviour); landscape
+ * media is never affected, and the clamp is scoped to post rendering so it never touches the camera,
+ * composer previews or the full-screen viewer.
  */
-private object FeedMediaAspectFingerprint : Fingerprint(
-    returnType = "V",
+private object TimelinePostMediaAspectFingerprint : Fingerprint(
+    definingClass = "Lcom/x/urt/items/post/",
     filters = listOf(
-        methodCall(definingClass = "Lcom/x/models/media/b;", name = "a"),
-        methodCall(definingClass = "Ljava/lang/Float;", name = "isNaN"),
-        methodCall(definingClass = "Lcom/x/urt/items/post/media/b0;", name = "<init>"),
+        methodCall(definingClass = ASPECT_SOURCE_CLASS, name = ASPECT_SOURCE_NAME),
     ),
 )
 
 private object InlineMediaAspectResolverFingerprint : Fingerprint(
     returnType = "Lkotlin/Pair;",
     filters = listOf(
-        methodCall(definingClass = "Lcom/x/models/media/b;", name = "a"),
+        methodCall(definingClass = ASPECT_SOURCE_CLASS, name = ASPECT_SOURCE_NAME),
         methodCall(definingClass = "Lkotlin/ranges/RangesKt;", name = "coerceIn"),
         methodCall(definingClass = "Ljava/lang/Float;", name = "valueOf"),
     ),
@@ -68,9 +70,9 @@ private object InlineMediaAspectResolverFingerprint : Fingerprint(
 val compactTimelineMediaPatch =
     patch(
         name = "NewX: Compact timeline media",
-        description = "Caps how tall images, GIFs and videos are rendered in the timeline so tall " +
-            "media does not dominate the feed, like old X. Pick the cap in Piko settings " +
-            "(Appearance → Compact timeline media).",
+        description = "Caps how tall images, GIFs and videos are rendered in the timeline, profile " +
+            "and search so tall media does not dominate the feed, like old X. Pick the cap in Piko " +
+            "settings (Appearance → Compact timeline media).",
         default = true,
     ) {
         unsupportedOnMount()
@@ -95,37 +97,63 @@ val compactTimelineMediaPatch =
         )
 
         execute {
-            clampFeedMediaAspect()
+            clampTimelinePostMediaAspect()
             clampInlineMediaAspect()
         }
     }
 
 /**
- * Feed path: clamp the media aspect ratio right where `c0.a` reads it from `b.a()`, before it is
- * used to compute the media layout bounds.
+ * Timeline post path: clamp every media aspect-ratio read (`com.x.models.media.b.a()`) in the
+ * post-rendering composables, right where each is produced, before it is used to lay out the media.
  */
-private fun clampFeedMediaAspect() {
-    val match =
-        requireExactlyOne(
-            "NewX feed media aspect-ratio computation",
-            FeedMediaAspectFingerprint.matchAllOrNull().orEmpty(),
-        ) { "${it.classDef.type}->${it.method.name}" }
-
-    val method = match.method
-    val aspectCallIndex = match.instructionMatches.first().index
-    val moveResult = method.instructions.toList()[aspectCallIndex + 1]
-    if (moveResult.opcode != Opcode.MOVE_RESULT) {
-        throw PatchException("NewX feed media: move-result not found after b.a()")
+private fun clampTimelinePostMediaAspect() {
+    val matches =
+        TimelinePostMediaAspectFingerprint.matchAllOrNull().orEmpty()
+    if (matches.isEmpty()) {
+        throw PatchException("NewX timeline post media aspect readers not found")
     }
-    val register = (moveResult as OneRegisterInstruction).registerA
 
-    method.addInstructions(
-        aspectCallIndex + 2,
-        """
-            invoke-static {v$register}, $EXTENSION_DESCRIPTOR->clamp(F)F
-            move-result v$register
-        """,
-    )
+    matches.forEach { match ->
+        val method = match.method
+        val instructions = method.instructions.toList()
+
+        // Indices of every `b.a()` invoke in this method.
+        val aspectCallIndices =
+            instructions.indices.filter { index ->
+                val instruction = instructions[index]
+                instruction.getReference<MethodReference>()
+                    ?.let {
+                        it.definingClass == ASPECT_SOURCE_CLASS &&
+                            it.name == ASPECT_SOURCE_NAME &&
+                            it.returnType == "F" &&
+                            it.parameterTypes.isEmpty()
+                    } == true
+            }
+
+        // Insert in reverse so earlier indices stay valid as instructions are added.
+        aspectCallIndices.reversed().forEach { callIndex ->
+            val moveResult = instructions.getOrNull(callIndex + 1)
+            if (moveResult?.opcode != Opcode.MOVE_RESULT) {
+                throw PatchException(
+                    "NewX timeline media: move-result not found after b.a() in " +
+                        "${method.name} at $callIndex",
+                )
+            }
+            val register = (moveResult as OneRegisterInstruction).registerA
+            if (register > 15) {
+                throw PatchException(
+                    "NewX timeline media: aspect register v$register out of range in ${method.name}",
+                )
+            }
+            method.addInstructions(
+                callIndex + 2,
+                """
+                    invoke-static {v$register}, $EXTENSION_DESCRIPTOR->clamp(F)F
+                    move-result v$register
+                """,
+            )
+        }
+    }
 }
 
 /**
