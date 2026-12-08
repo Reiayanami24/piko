@@ -40,7 +40,9 @@ public final class CompactMedia {
     }
 
     private static float minAspectRatio() {
-        String value = SettingsRegistry.getStringOrDefault(SETTING, "off");
+        // Default matches the patch's UI default (Square 1:1) so the cap is active out of the box,
+        // even before the user opens the setting. "off" disables it.
+        String value = SettingsRegistry.getStringOrDefault(SETTING, "1.0");
         if (value == null) {
             return 0f;
         }
