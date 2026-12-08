@@ -11,28 +11,26 @@ import app.crimera.patches.newx.utils.unsupportedOnMount
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.string
 import app.morphe.patcher.util.returnEarly
 
 /**
- * On tablets / wide screens New X shows a persistent side navigation (the "large screen" layout:
- * `com.x.main.largescreen` with its side column), instead of the phone bottom navigation bar.
+ * On tablets / wide screens New X uses a "large screen" layout: the primary navigation becomes a
+ * vertical side rail (and side columns appear) instead of the phone bottom navigation bar.
  *
- * That layout is gated by X's own feature switch `android_large_screens_sidebars_enabled`, read in
- * `com.x.featureswitches.DefaultLargeScreenLayoutFeatures` via
- * `FeatureSwitchesRepository.peekBoolean(...)`. The value flows through two boolean accessors
- * (`peekLiveValue()` and `isSidebarsEnabled()`), both of which carry the flag name as a string
- * literal. (Piko's generic feature-flag override only hooks `getBoolean`, not `peekBoolean`, so it
- * cannot turn this off — it must be forced directly.)
+ * Whether the large-screen layout is used comes from `com.x.compose.core.e1`, X's central
+ * "is large screen" helper. It derives a boolean from the window width size class, e.g.:
  *
- * Forcing those accessors to return false makes X use the phone layout with the bottom navigation
- * bar on tablets, the way old X did.
+ *     e1.b(Composer): windowSizeClass.widthDp >= 480 -> true   // large screen
+ *
+ * and exposes it through the boolean accessors `b`, `d`, `f` (all `(Composer)Z`). Every adaptive
+ * layout decision, including the nav rail vs bottom bar gate in the landing layout, reads one of
+ * these. Forcing them all to return false makes X treat the window as a phone, so the bottom
+ * navigation bar is used on tablets, the way old X did.
  */
-private const val SIDEBARS_FLAG = "android_large_screens_sidebars_enabled"
-
-private object LargeScreenSidebarsEnabledFingerprint : Fingerprint(
+private object IsLargeScreenFingerprint : Fingerprint(
+    definingClass = "Lcom/x/compose/core/e1;",
     returnType = "Z",
-    filters = listOf(string(SIDEBARS_FLAG)),
+    parameters = listOf("Landroidx/compose/runtime/Composer;"),
 )
 
 @Suppress("unused")
@@ -40,8 +38,8 @@ val tabletBottomNavPatch =
     patch(
         name = "NewX: Force bottom navigation bar on tablets",
         description = "Uses the phone layout (bottom navigation bar) on tablets instead of the " +
-            "large-screen side navigation, the way old X did. Disables X's " +
-            "android_large_screens_sidebars_enabled behavior.",
+            "large-screen side navigation, the way old X did. Forces X's \"is large screen\" " +
+            "checks to report a compact (phone) window.",
         default = true,
     ) {
         unsupportedOnMount(default = false)
@@ -49,14 +47,10 @@ val tabletBottomNavPatch =
         category("NewX patches")
 
         execute {
-            val matches = LargeScreenSidebarsEnabledFingerprint.matchAllOrNull().orEmpty()
+            val matches = IsLargeScreenFingerprint.matchAllOrNull().orEmpty()
             if (matches.isEmpty()) {
-                throw PatchException(
-                    "NewX large-screen sidebars gate not found ($SIDEBARS_FLAG)",
-                )
+                throw PatchException("NewX \"is large screen\" accessors not found (com.x.compose.core.e1)")
             }
-            // Both the live-value accessor and the enabled accessor carry the flag string; force
-            // every boolean accessor of this flag to report "disabled".
             matches.forEach { it.method.returnEarly(false) }
         }
     }
