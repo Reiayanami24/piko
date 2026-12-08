@@ -78,6 +78,23 @@ private object LocaleManagerSetFingerprint : Fingerprint(
     ),
 )
 
+/**
+ * The language X tells its servers (the `Accept-Language` and `X-Twitter-Client-Language` headers,
+ * which the server uses to localize server-driven content such as the Explore tabs and trend
+ * category labels) is built in `com.x.xinfra.headers.e.c()` from the *application* context's locale
+ * — which stays the system language even when the UI is overridden per-activity. Overriding it to
+ * the chosen tag makes the server send content in that language, without touching the OS locale.
+ */
+private object HeaderLanguageFingerprint : Fingerprint(
+    definingClass = "Lcom/x/xinfra/headers/",
+    returnType = "Ljava/lang/String;",
+    parameters = emptyList(),
+    filters = listOf(
+        methodCall(definingClass = "Ljava/util/Locale;", name = "getLanguage"),
+        methodCall(definingClass = "Ljava/util/Locale;", name = "getCountry"),
+    ),
+)
+
 @Suppress("unused")
 val displayLanguagePatch =
     patch(
@@ -143,6 +160,20 @@ val displayLanguagePatch =
                     const-string v0, "$tag"
                     invoke-static {v0}, Ljava/util/Locale;->forLanguageTag(Ljava/lang/String;)Ljava/util/Locale;
                     move-result-object v0
+                    return-object v0
+                """,
+            )
+
+            // Also tell X's servers this language, so server-driven content (Explore tabs, trend
+            // category labels, etc.) is localized to match. The header value is the language subtag.
+            val headerLanguage = tag.substringBefore('-').substringBefore('_')
+            requireExactlyOne(
+                "NewX server language header method",
+                HeaderLanguageFingerprint.matchAllOrNull().orEmpty(),
+            ) { "${it.classDef.type}->${it.method.name}" }.method.addInstructions(
+                0,
+                """
+                    const-string v0, "$headerLanguage"
                     return-object v0
                 """,
             )
