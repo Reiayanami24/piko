@@ -14,6 +14,15 @@
 
 </div>
 
+> ## ⭐ NewX Custom Patches (this fork)
+>
+> This fork adds extra **NewX** patches for **X 12.48.1-prod.01**:
+> **in-app display language** (keyboard stays independent) · **compact timeline media** · **restore the profile Likes tab** · **tablet bottom navigation** · **persistent English Piko settings**.
+>
+> ### ➡️ [**Download the latest build (Releases)**](https://github.com/Reiayanami24/piko/releases/latest)
+>
+> Grab `newx-custom-patches.mpp` from the latest release, patch X 12.48.1 with a Morphe-based patcher, enable the **NewX patches**, then set your options in **Piko settings**. See the release notes for the full feature list and steps.
+
 ## 🕹️ Usage
 
 Starting with patches v3.0.0, Piko patches use [Morphe](https://morphe.software).

@@ -26,10 +26,43 @@ jobs:
           ./gradlew --no-daemon clean buildAndroid
           echo "=== built artifacts ==="
           ls -la patches/build/libs/
-          TAG="branch-${REF_NAME//\//-}"
+          # Give the asset a descriptive, stable name.
+          MPP="$(ls patches/build/libs/*.mpp | head -1)"
+          cp "$MPP" "newx-custom-patches.mpp"
+
+          cat > release-notes.md <<'NOTES'
+          Custom **NewX** patches for the X (Twitter) Android app, built on [piko](https://github.com/crimera/piko) / the Morphe patcher.
+
+          **Target app:** `com.twitter.android` **12.48.1-prod.01** (NewX clone). Compatible range: 12.45.1 – 12.48.1-prod.01.
+
+          ## What's included
+
+          All of these are **NewX patches**, toggleable in Piko settings after patching:
+
+          | Feature | What it does | Setting |
+          |---|---|---|
+          | **In-app display language** | Change X's language (e.g. Japanese) without the touch keyboard following it. Server content matches too. | Appearance → Display language |
+          | **Compact timeline media** | Caps how tall images / GIFs / videos render so tall media doesn't dominate the feed (home, profile, search, video). | Appearance → Compact timeline media |
+          | **Restore profile Likes tab** | Brings the Likes tab back on your own profile (NewX moved it into History). Your likes stay private to you. | Navigation → Profile Likes tab |
+          | **Tablet bottom navigation** | Reverts the tablet side-rail back to the old-X bottom navigation bar. | (on when patch enabled) |
+          | **Persistent English Piko settings** | Keeps the Piko settings panel in English even when X's app language is Japanese. | (on when patch enabled) |
+
+          ## How to use
+
+          1. Get the X APK **12.48.1-prod.01** (NewX clone variant).
+          2. Patch it with a Morphe-based patcher, selecting **`newx-custom-patches.mpp`** from this release.
+          3. Enable the **NewX patches** (grouped at the top) and the feature toggles you want.
+          4. Install the patched APK, then pick your options in **Piko settings**. Most options apply **after restarting X**.
+
+          > These patches target the obfuscated internals of X **12.48.1-prod.01** specifically. A newer X version may shift the targets and require a rebuild.
+          NOTES
+
+          TAG="newx-custom-v1"
+          # Clean up the old auto prerelease name if present.
+          gh release delete "branch-${REF_NAME//\//-}" --yes --cleanup-tag || true
           gh release delete "$TAG" --yes --cleanup-tag || true
-          gh release create "$TAG" patches/build/libs/*.mpp \
-            --prerelease \
-            --title "Build: ${REF_NAME}" \
-            --notes "Automated build of ${REF_NAME} at ${SHA}. Add the .mpp as a patch source in your manager." \
+          gh release create "$TAG" newx-custom-patches.mpp \
+            --latest \
+            --title "NewX Custom Patches — X 12.48.1" \
+            --notes-file release-notes.md \
             --target "${SHA}"
