@@ -36,26 +36,39 @@ private const val ASPECT_SOURCE_NAME = "a"
  * Caps how tall New X renders timeline media (images, GIFs, videos).
  *
  * New X's feed redesign lets timeline media show uncropped up to a 3:4 portrait ratio (an aspect
- * ratio, width / height, of 0.75), so tall media dominates the feed, the profile grid and search.
- * The media's display aspect ratio comes from `com.x.models.media.b.a()F` (width / height), which is
- * read by every post-rendering composable in `com.x.urt.items.post.*`:
- * - `...post.media.c0.a` builds the image layout bounds (search / explore).
- * - `...post.n1.b` builds the media container (home / profile, including inline video).
- * - `...post.x6.invoke` sizes post media.
+ * ratio, width / height, of 0.75), so tall media dominates the feed, the profile and search. The
+ * media's display aspect ratio comes from `com.x.models.media.b.a()F` (width / height).
  *
- * Every `b.a()` read in that package is routed through {@code CompactMedia.clamp(F)F}, which raises
- * the ratio to the minimum chosen in Piko settings (Appearance → Compact timeline media) so portrait
- * media is shorter. Inline quote tweets / DMs go through `com.x.ui.common.media.o1.k`, whose final
- * aspect-ratio float is clamped too. "Off" returns the value unchanged (stock behaviour); landscape
- * media is never affected, and the clamp is scoped to post rendering so it never touches the camera,
- * composer previews or the full-screen viewer.
+ * A feed post can be rendered by several different composables depending on its content — a plain
+ * image, a card, a quote tweet, or a video each use a different renderer — so clamping only the main
+ * `com.x.urt.items.post.*` image path left other kinds of media uncapped ("some are fine, others are
+ * too big"). This clamps every `b.a()` read across all of the inline-media rendering packages
+ * (see {@link #INLINE_MEDIA_PACKAGES}), routing each through {@code CompactMedia.clamp(F)F} which
+ * raises the ratio to the minimum chosen in Piko settings (Appearance → Compact timeline media).
+ * Inline quote tweets go through `com.x.ui.common.media.o1.k`, whose final aspect-ratio float is
+ * clamped at the `Pair` instead (so its internal crop logic is untouched). "Off" returns the value
+ * unchanged; landscape media is never affected; the camera, composer and full-screen viewer are
+ * excluded, so only inline timeline/feed media is capped.
  */
-private object TimelinePostMediaAspectFingerprint : Fingerprint(
-    definingClass = "Lcom/x/urt/items/post/",
+private object MediaAspectReaderFingerprint : Fingerprint(
     filters = listOf(
         methodCall(definingClass = ASPECT_SOURCE_CLASS, name = ASPECT_SOURCE_NAME),
     ),
 )
+
+/**
+ * Rendering packages whose inline media should be capped (feed/profile/search posts, inline media,
+ * quote tweets, cards). The video player (`media/playback/ui`) and the full-screen video tab
+ * (`video/tab`) are deliberately excluded so full-screen video keeps its real aspect ratio; inline
+ * video container sizing is already covered via `urt/items/post/n1.b`.
+ */
+private val INLINE_MEDIA_PACKAGES =
+    listOf(
+        "Lcom/x/urt/items/",
+        "Lcom/x/ui/common/media/",
+        "Lcom/x/ui/common/post/",
+        "Lcom/x/cards/impl/",
+    )
 
 private object InlineMediaAspectResolverFingerprint : Fingerprint(
     returnType = "Lkotlin/Pair;",
@@ -97,31 +110,37 @@ val compactTimelineMediaPatch =
         )
 
         execute {
-            clampTimelinePostMediaAspect()
+            clampInlineMediaAspectReads()
             clampInlineMediaAspect()
         }
     }
 
 /**
- * Timeline post path: clamp every media aspect-ratio read (`com.x.models.media.b.a()`) in the
- * post-rendering composables, right where each is produced, before it is used to lay out the media.
+ * Clamp every media aspect-ratio read (`com.x.models.media.b.a()`) in the inline-media rendering
+ * packages, right where each value is produced, before it is used to lay out the media. This covers
+ * the different renderers a feed post can use (image, card, quote, video). `o1.k` is skipped here
+ * because its final value is clamped at its `Pair` instead; the camera, composer and full-screen
+ * viewer are never in the package list, so they are untouched.
  */
-private fun clampTimelinePostMediaAspect() {
-    val matches =
-        TimelinePostMediaAspectFingerprint.matchAllOrNull().orEmpty()
+private fun clampInlineMediaAspectReads() {
+    val matches = MediaAspectReaderFingerprint.matchAllOrNull().orEmpty()
     if (matches.isEmpty()) {
-        throw PatchException("NewX timeline post media aspect readers not found")
+        throw PatchException("NewX media aspect readers not found")
     }
 
+    var clamped = 0
     matches.forEach { match ->
+        val type = match.classDef.type
+        if (INLINE_MEDIA_PACKAGES.none { type.startsWith(it) }) return@forEach
+        // o1.k is handled by clampInlineMediaAspect() at its Pair; don't double-clamp its reads.
+        if (type == "Lcom/x/ui/common/media/o1;" && match.method.name == "k") return@forEach
+
         val method = match.method
         val instructions = method.instructions.toList()
 
-        // Indices of every `b.a()` invoke in this method.
         val aspectCallIndices =
             instructions.indices.filter { index ->
-                val instruction = instructions[index]
-                instruction.getReference<MethodReference>()
+                instructions[index].getReference<MethodReference>()
                     ?.let {
                         it.definingClass == ASPECT_SOURCE_CLASS &&
                             it.name == ASPECT_SOURCE_NAME &&
@@ -131,20 +150,13 @@ private fun clampTimelinePostMediaAspect() {
             }
 
         // Insert in reverse so earlier indices stay valid as instructions are added.
-        aspectCallIndices.reversed().forEach { callIndex ->
+        aspectCallIndices.reversed().forEach skip@{ callIndex ->
             val moveResult = instructions.getOrNull(callIndex + 1)
-            if (moveResult?.opcode != Opcode.MOVE_RESULT) {
-                throw PatchException(
-                    "NewX timeline media: move-result not found after b.a() in " +
-                        "${method.name} at $callIndex",
-                )
-            }
+            if (moveResult?.opcode != Opcode.MOVE_RESULT) return@skip
             val register = (moveResult as OneRegisterInstruction).registerA
-            if (register > 15) {
-                throw PatchException(
-                    "NewX timeline media: aspect register v$register out of range in ${method.name}",
-                )
-            }
+            // invoke-static can only address v0..v15; skip reads whose register is higher rather
+            // than failing the whole patch.
+            if (register > 15) return@skip
             method.addInstructions(
                 callIndex + 2,
                 """
@@ -152,7 +164,12 @@ private fun clampTimelinePostMediaAspect() {
                     move-result v$register
                 """,
             )
+            clamped++
         }
+    }
+
+    if (clamped == 0) {
+        throw PatchException("NewX media: no aspect reads were clamped")
     }
 }
 
