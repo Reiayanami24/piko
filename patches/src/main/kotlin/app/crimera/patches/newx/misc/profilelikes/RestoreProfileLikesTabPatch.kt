@@ -16,7 +16,6 @@ import app.crimera.patches.settings.settingStrings
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
-import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
@@ -43,13 +42,11 @@ private const val EXTENSION_DESCRIPTOR = "Lapp/morphe/extension/newx/profile/Pro
  */
 private object ProfileTabsFingerprint : Fingerprint(
     returnType = "Ljava/lang/Object;",
+    // Identified by the tab list being built with listOfNotNull and the navigation-route -> tab-type
+    // mapper (com.x.profile.c.b). This pair matches com.x.profile.o.emit exactly once and avoids the
+    // obfuscated navigation-route class name, which R8 reshuffles between app versions.
     filters = listOf(
         methodCall(definingClass = "Lkotlin/collections/CollectionsKt;", name = "listOfNotNull"),
-        fieldAccess(
-            opcode = Opcode.SGET_OBJECT,
-            definingClass = "Lcom/x/navigation/no;",
-            name = "Favorites",
-        ),
         methodCall(definingClass = "Lcom/x/profile/c;", name = "b"),
     ),
 )

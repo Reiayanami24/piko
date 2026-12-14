@@ -128,12 +128,19 @@ private fun clampInlineMediaAspectReads() {
         throw PatchException("NewX media aspect readers not found")
     }
 
+    // The inline resolver (o1.k in 12.48.x, q1.k in 12.50.x) is clamped at its Pair instead, so its
+    // internal reads must not also be clamped here. Resolve it by structure rather than by its
+    // obfuscated class name, which R8 reshuffles between app versions.
+    val resolver = InlineMediaAspectResolverFingerprint.matchAllOrNull().orEmpty().singleOrNull()
+    val resolverType = resolver?.classDef?.type
+    val resolverName = resolver?.method?.name
+
     var clamped = 0
     matches.forEach { match ->
         val type = match.classDef.type
         if (INLINE_MEDIA_PACKAGES.none { type.startsWith(it) }) return@forEach
-        // o1.k is handled by clampInlineMediaAspect() at its Pair; don't double-clamp its reads.
-        if (type == "Lcom/x/ui/common/media/o1;" && match.method.name == "k") return@forEach
+        // Don't double-clamp the inline resolver's reads (handled at its Pair).
+        if (type == resolverType && match.method.name == resolverName) return@forEach
 
         val method = match.method
         val instructions = method.instructions.toList()
