@@ -83,7 +83,6 @@ private const val DRAWER_RESOURCE_TYPE = "string"
 private const val DRAWER_TAB_DONE_LABEL = "piko_drawer_tab_done"
 private const val COMPOSER_DESCRIPTOR = "Landroidx/compose/runtime/Composer;"
 private const val FUNCTION0_DESCRIPTOR = "Lkotlin/jvm/functions/Function0;"
-private const val FUNCTION1_DESCRIPTOR = "Lkotlin/jvm/functions/Function1;"
 private const val FUNCTION2_DESCRIPTOR = "Lkotlin/jvm/functions/Function2;"
 private const val FUNCTION3_DESCRIPTOR = "Lkotlin/jvm/functions/Function3;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
@@ -508,6 +507,8 @@ private data class DrawerTabNavigation(
     val componentClass: String,
     val enumType: String,
     val tabChangeFunctionField: FieldReference,
+    val tabChangeMethod: MethodReference,
+    val tabChangeIsInterface: Boolean,
     val closerField: FieldReference,
     val closerMethod: MethodReference,
     val closerArgField: FieldReference,
@@ -516,6 +517,19 @@ private data class DrawerTabNavigation(
 private val CASE_END_OPCODES = setOf(Opcode.RETURN_OBJECT, Opcode.RETURN_VOID, Opcode.THROW)
 
 private val INVOKE_INTERFACE_OPCODES = listOf(Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE)
+
+/**
+ * The tab-change dispatcher is invoked through a single-argument `invoke(Object)Object` method. Up
+ * to X 12.51 that receiver is a [kotlin.jvm.functions.Function1] (invoke-interface); from 12.52 the
+ * landing component holds a dedicated `com.x.main.tabs` dispatcher class invoked with invoke-virtual.
+ * Accept both so the Communities/Spaces anchor resolves regardless of the receiver's shape.
+ */
+private val TAB_CHANGE_INVOKE_OPCODES = listOf(
+    Opcode.INVOKE_INTERFACE,
+    Opcode.INVOKE_INTERFACE_RANGE,
+    Opcode.INVOKE_VIRTUAL,
+    Opcode.INVOKE_VIRTUAL_RANGE,
+)
 
 /** Item-model drawers dispatch Communities from the landing component's item handler. */
 /**
@@ -557,40 +571,43 @@ private fun resolveItemDrawerTabNavigation(
     model: DrawerItemModel,
 ): DrawerTabNavigation {
     val itemType = model.itemRenderer.parameterTypes[model.itemParameterIndex].toString()
-    val communitiesTitle = resourceId(ResourceType.STRING, "drawer_communities_title").toInt()
-    val communitiesItem = requireExactlyOne(
-        "NewX drawer Communities item", model.branchesWithTitle(communitiesTitle),
-    ).itemType
+    // Anchor on the Spaces tab rather than Communities: both route through the component's generic
+    // `invoke(navigationEnum)` tab-change dispatcher up to 12.51, but in 12.52+ the Communities item
+    // was special-cased to build a dedicated navigation destination (a `com.x.navigation` model
+    // constructed inline) instead of reading the enum constant, while Spaces still uses the clean
+    // `field.invoke(enum)` + drawer-close shape in every supported build. The matched enum value is
+    // only used to locate the dispatch; the shortcut bodies below read DM/GROK/NOTIFICATIONS.
     val match = requireExactlyOne(
-        "NewX item drawer Communities navigation",
+        "NewX item drawer tab navigation",
         Fingerprint(
             definingClass = "Lcom/x/main/landing/",
             parameters = listOf(itemType),
             returnType = "V",
             isStatic = false,
             filters = listOf(
-                fieldAccess(opcode = Opcode.SGET_OBJECT, definingClass = communitiesItem, type = communitiesItem),
-                fieldAccess(opcode = Opcode.SGET_OBJECT, definingClass = tabData.navigationType, name = "COMMUNITIES"),
+                fieldAccess(opcode = Opcode.SGET_OBJECT, definingClass = tabData.navigationType, name = "SPACES"),
                 methodCall(
-                    definingClass = FUNCTION1_DESCRIPTOR,
                     name = "invoke",
                     parameters = listOf(OBJECT_DESCRIPTOR),
                     returnType = OBJECT_DESCRIPTOR,
-                    opcodes = INVOKE_INTERFACE_OPCODES,
+                    opcodes = TAB_CHANGE_INVOKE_OPCODES,
                 ),
             ),
         ).scopedMatchAll(),
     )
     val method = match.originalMethod
     val code = method.instructions.toList()
-    val enumRead = match.instructionMatches[1].index
-    val tabChange = match.instructionMatches[2].index
+    val enumRead = match.instructionMatches[0].index
+    val tabChange = match.instructionMatches[1].index
+    val tabChangeMethod = code[tabChange].getReference<MethodReference>()
+        ?: throw PatchException("NewX drawer tab-change call has no method reference in $method")
+    val tabChangeIsInterface = code[tabChange].opcode in INVOKE_INTERFACE_OPCODES
     val close = method.closeEventCallIndex(tabChange)
     val (tabFunction, tabArgument) = code[tabChange].registersUsed
     val (closeReceiver, closeArgument) = code[close].registersUsed
     val enumRegister = (code[enumRead] as OneRegisterInstruction).registerA
     if (!method.provesValueFromInstruction(enumRead, enumRegister, tabChange, tabArgument)) {
-        throw PatchException("NewX drawer Communities enum does not reach the tab callback in $method")
+        throw PatchException("NewX drawer Spaces enum does not reach the tab callback in $method")
     }
 
     fun componentField(callIndex: Int, register: Int): FieldReference = requireExactlyOne(
@@ -614,13 +631,15 @@ private fun resolveItemDrawerTabNavigation(
     val closeArgumentField = method.closeEventFields(close, closeArgument).let { fields ->
         requireExactlyOne("NewX drawer close event in $method", fields)
     }
-    if (tabChangeField.type != FUNCTION1_DESCRIPTOR || closeField.type != closeMethod.definingClass) {
+    if (tabChangeField.type != tabChangeMethod.definingClass || closeField.type != closeMethod.definingClass) {
         throw PatchException("NewX item drawer tab-change or close receiver has changed type in $method")
     }
     return DrawerTabNavigation(
         componentClass = method.definingClass,
         enumType = tabData.navigationType,
         tabChangeFunctionField = tabChangeField,
+        tabChangeMethod = tabChangeMethod,
+        tabChangeIsInterface = tabChangeIsInterface,
         closerField = closeField,
         closerMethod = closeMethod,
         closerArgField = closeArgumentField,
@@ -699,13 +718,13 @@ private fun replaceDrawerTabOpenerBody(
         ifEqz(1, Target.Local(DRAWER_TAB_DONE_LABEL))
         checkCast(1, navigation.componentClass)
         iget(2, 1, navigation.tabChangeFunctionField)
-        invokeInterface(
-            methodReference(
-                "$FUNCTION1_DESCRIPTOR->invoke($OBJECT_DESCRIPTOR)$OBJECT_DESCRIPTOR",
-            ),
-            2,
-            0,
-        )
+        // The dispatcher is `Function1.invoke` (invoke-interface) up to 12.51 and a dedicated
+        // `com.x.main.tabs` dispatcher (invoke-virtual) from 12.52; emit whichever the anchor matched.
+        if (navigation.tabChangeIsInterface) {
+            invokeInterface(navigation.tabChangeMethod, 2, 0)
+        } else {
+            invokeVirtual(navigation.tabChangeMethod, 2, 0)
+        }
         sget(0, navigation.closerArgField)
         iget(2, 1, navigation.closerField)
         invokeInterface(navigation.closerMethod, 2, 0)
