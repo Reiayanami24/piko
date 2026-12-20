@@ -18,19 +18,22 @@ import app.morphe.extension.crimera.settings.SettingsRegistry;
  * Restores the Likes tab on the New X profile.
  * <p>
  * New X stopped emitting the Favorites (Likes) tab from the profile tab builder
- * ({@code com.x.profile.o.emit}); the tab type ({@code com.x.profile.d1.Favorites}), its navigation
- * route and its timeline loader all still exist. The patched builder calls {@link #appendIfEnabled}
- * with the finished tab list and the profile's user id, and this adds a Favorites tab so the user's
- * own likes appear on their profile again (other users' likes stay private / empty server-side).
+ * ({@code com.x.profile.<obf>.emit}); the tab type (the {@code Favorites} constant of the profile
+ * tab-type enum), its navigation route and its timeline loader all still exist. The patched builder
+ * calls {@link #appendIfEnabled} with the finished tab list and the profile's user id, and this adds
+ * a Favorites tab so the user's own likes appear on their profile again (other users' likes stay
+ * private / empty server-side).
  * <p>
- * All reflection is wrapped so that any mismatch simply returns the list unchanged — the tab bar is
- * never broken by this. The obfuscated class / enum names are specific to the targeted X build.
+ * The obfuscated class names of the ProfileTab holder and the tab-type enum are reshuffled by R8 on
+ * every app version. To avoid hardcoding them, the classes are derived at runtime from an existing
+ * tab already in the list: its class is the ProfileTab holder, and its 4-argument constructor's first
+ * parameter is the tab-type enum. Only the enum constant name ("Favorites") is stable and literal.
+ * All reflection is wrapped so any mismatch simply returns the list unchanged — the tab bar is never
+ * broken by this.
  */
 public final class ProfileLikesTab {
 
     private static final String SETTING = "newx.appearance.profile_likes_tab";
-    private static final String TAB_CLASS = "com.x.profile.z0";
-    private static final String TAB_TYPE_CLASS = "com.x.profile.d1";
     private static final String FAVORITES = "Favorites";
     /** Kotlin synthetic default-argument mask used by the existing tab constructions. */
     private static final int DEFAULT_ARG_MASK = 12;
@@ -45,26 +48,33 @@ public final class ProfileLikesTab {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static List appendIfEnabled(List tabs, Object userId) {
         try {
-            if (tabs == null || userId == null) {
+            if (tabs == null || tabs.isEmpty() || userId == null) {
                 return tabs;
             }
             if (!SettingsRegistry.getBooleanOrDefault(SETTING, true)) {
                 return tabs;
             }
 
-            Class<?> tabTypeClass = Class.forName(TAB_TYPE_CLASS);
-            Object favorites = Enum.valueOf((Class) tabTypeClass, FAVORITES);
-
-            // Don't add a second Likes tab if this account already shows one.
-            if (containsType(tabs, favorites)) {
+            // Derive the ProfileTab holder class from an existing tab, and the tab-type enum from
+            // that class's 4-argument constructor (tabType, userId, subTabs, argMask).
+            Object sample = firstNonNull(tabs);
+            if (sample == null) {
                 return tabs;
             }
-
-            Class<?> tabClass = Class.forName(TAB_CLASS);
-            Constructor<?> ctor = findConstructor(tabClass, tabTypeClass);
+            Class<?> tabClass = sample.getClass();
+            Constructor<?> ctor = findConstructor(tabClass);
             if (ctor == null) {
                 return tabs;
             }
+            Class<?> tabTypeClass = ctor.getParameterTypes()[0];
+
+            Object favorites = Enum.valueOf((Class) tabTypeClass, FAVORITES);
+
+            // Don't add a second Likes tab if this account already shows one.
+            if (containsType(tabs, tabClass, tabTypeClass, favorites)) {
+                return tabs;
+            }
+
             ctor.setAccessible(true);
             Object tab = ctor.newInstance(favorites, userId, Collections.emptyList(), DEFAULT_ARG_MASK);
 
@@ -77,18 +87,41 @@ public final class ProfileLikesTab {
         }
     }
 
-    private static boolean containsType(List tabs, Object favorites) {
+    private static Object firstNonNull(List tabs) {
+        for (Object tab : tabs) {
+            if (tab != null) {
+                return tab;
+            }
+        }
+        return null;
+    }
+
+    /** The ProfileTab constructor: (tabTypeEnum, userId, subTabs:List, argMask:int). */
+    private static Constructor<?> findConstructor(Class<?> tabClass) {
+        for (Constructor<?> c : tabClass.getDeclaredConstructors()) {
+            Class<?>[] p = c.getParameterTypes();
+            if (p.length == 4 && p[0].isEnum() && p[2] == List.class && p[3] == int.class) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsType(List tabs, Class<?> tabClass, Class<?> tabTypeClass, Object favorites) {
         try {
             Field typeField = null;
-            for (Object tab : tabs) {
-                if (tab == null) {
-                    continue;
-                }
-                if (typeField == null) {
-                    typeField = tab.getClass().getDeclaredField("a");
+            for (Field f : tabClass.getDeclaredFields()) {
+                if (f.getType() == tabTypeClass) {
+                    typeField = f;
                     typeField.setAccessible(true);
+                    break;
                 }
-                if (favorites.equals(typeField.get(tab))) {
+            }
+            if (typeField == null) {
+                return false;
+            }
+            for (Object tab : tabs) {
+                if (tab != null && favorites.equals(typeField.get(tab))) {
                     return true;
                 }
             }
@@ -96,18 +129,5 @@ public final class ProfileLikesTab {
             // If we can't tell, fall through and allow the add.
         }
         return false;
-    }
-
-    private static Constructor<?> findConstructor(Class<?> tabClass, Class<?> tabTypeClass) {
-        for (Constructor<?> c : tabClass.getDeclaredConstructors()) {
-            Class<?>[] p = c.getParameterTypes();
-            if (p.length == 4
-                    && p[0] == tabTypeClass
-                    && p[2] == List.class
-                    && p[3] == int.class) {
-                return c;
-            }
-        }
-        return null;
     }
 }

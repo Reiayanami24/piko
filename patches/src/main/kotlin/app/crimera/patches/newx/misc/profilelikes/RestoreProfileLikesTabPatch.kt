@@ -102,20 +102,22 @@ val restoreProfileLikesTabPatch =
             }
             val listRegister = (listResult as OneRegisterInstruction).registerA
 
-            // The viewed profile's id is the fh argument (2nd parameter) of the tab constructions.
+            // The viewed profile's id is the 2nd argument of the ProfileTab constructions. The
+            // ProfileTab holder, tab-type enum and id-type classes are all obfuscated and renamed by
+            // R8 every app version, so the constructor is matched by shape instead of by name:
+            // a com.x.profile.* <init> taking (tabTypeEnum, com.x.models.* id, List, int). The 2nd
+            // register (registerE) holds the profile id.
             val userIdRegister =
                 instructions.firstNotNullOfOrNull { instruction ->
                     (instruction as? Instruction35c)?.takeIf {
                         instruction.getReference<MethodReference>()?.let { ref ->
-                            ref.definingClass == "Lcom/x/profile/z0;" &&
-                                ref.name == "<init>" &&
-                                ref.parameterTypes.toList() ==
-                                listOf(
-                                    "Lcom/x/profile/d1;",
-                                    "Lcom/x/models/fh;",
-                                    "Ljava/util/List;",
-                                    "I",
-                                )
+                            ref.name == "<init>" &&
+                                ref.definingClass.startsWith("Lcom/x/profile/") &&
+                                ref.parameterTypes.size == 4 &&
+                                ref.parameterTypes[0].startsWith("Lcom/x/profile/") &&
+                                ref.parameterTypes[1].startsWith("Lcom/x/models/") &&
+                                ref.parameterTypes[2] == "Ljava/util/List;" &&
+                                ref.parameterTypes[3] == "I"
                         } == true
                     }?.registerE
                 } ?: throw PatchException("NewX profile tabs: profile id register not found")
