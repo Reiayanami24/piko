@@ -25,7 +25,13 @@ public final class DisplayLanguage {
     }
 
     private static String tag() {
-        String value = SettingsRegistry.getStringOrDefault(SETTING, "");
+        String value;
+        try {
+            value = SettingsRegistry.getStringOrDefault(SETTING, "");
+        } catch (Throwable ignored) {
+            // Read can happen before the settings registry is ready this early in startup.
+            return "";
+        }
         if (value == null) {
             return "";
         }
@@ -34,12 +40,21 @@ public final class DisplayLanguage {
     }
 
     /**
-     * Injection point. The locale X applies to its own resources, or {@code null} to follow the
-     * system language.
+     * Injection point. The locale X applies to its own resources. This replaces X's display-locale
+     * source method ({@code MainActivity.attachBaseContext} feeds the result straight into
+     * {@code Configuration.setLocale(...)} / {@code createConfigurationContext(...)}), so it must
+     * never return {@code null}: X 12.53's locale pipeline throws on a null locale, which crashed
+     * the app on boot whenever no in-app language override was set (the default "system" value).
+     * "Follow system" is therefore expressed as the current default locale, not null. Also hardened
+     * so a settings-registry read that is not ready this early in startup can never crash boot.
      */
     public static Locale getLocaleOrNull() {
-        String tag = tag();
-        return tag.isEmpty() ? null : Locale.forLanguageTag(tag);
+        try {
+            String tag = tag();
+            return tag.isEmpty() ? Locale.getDefault() : Locale.forLanguageTag(tag);
+        } catch (Throwable ignored) {
+            return Locale.getDefault();
+        }
     }
 
     /**
