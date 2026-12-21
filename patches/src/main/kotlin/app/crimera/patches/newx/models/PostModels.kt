@@ -659,8 +659,15 @@ private fun Method.hasInlineActionCollectionResultFlow(
     if (elementCastIndices.size != 1) return false
 
     val (elementCastIndex, elementRegister) = elementCastIndices.single()
-    val valueRegisters = linkedSetOf(elementRegister)
-    val pendingEntryResults = mutableMapOf<Int, Int>()
+    // Track every register that holds an inline-action entry (the resolved model type) across the
+    // rest of the presenter, then require exactly one ArrayList.add of such an entry. Seed with the
+    // element cast out of the iterator and additionally treat the result of any entry-type-returning
+    // call as an entry: up to X 12.51 the presenter threaded the iterated element straight into a
+    // single copy factory, but from 12.52 it reads the element's fields, rebuilds a fresh entry
+    // (new-instance + <init>) and runs it through a chain of copy factories before adding it, so the
+    // original cast register is overwritten and following it alone no longer reaches the add. A
+    // move-result that is not an entry drops its register so reused registers cannot match the add.
+    val entryRegisters = linkedSetOf(elementRegister)
     val consumerIndices = mutableListOf<Int>()
     for (index in elementCastIndex + 1 until methodInstructions.size) {
         val instruction = methodInstructions[index]
@@ -674,31 +681,25 @@ private fun Method.hasInlineActionCollectionResultFlow(
                 reference.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/Object;") &&
                 reference.returnType == "Z" &&
                 arguments.size == 2 &&
-                arguments[1] in valueRegisters
+                arguments[1] in entryRegisters
         ) {
             consumerIndices += index
-        }
-
-        if (
-            reference != null &&
-                reference.returnType == elementType &&
-                arguments.any { it in valueRegisters }
-        ) {
-            moveResultObjectRegister(index)?.let { resultRegister ->
-                pendingEntryResults[index + 1] = resultRegister
-            }
         }
 
         if (instruction.opcode == Opcode.MOVE_RESULT_OBJECT) {
             val resultRegister = (instruction as? OneRegisterInstruction)?.registerA
             if (resultRegister != null) {
-                valueRegisters.remove(resultRegister)
-                if (pendingEntryResults.remove(index) == resultRegister) {
-                    valueRegisters += resultRegister
+                val producerReturnType = methodInstructions.getOrNull(index - 1)
+                    ?.getReference<MethodReference>()
+                    ?.returnType
+                if (producerReturnType == elementType) {
+                    entryRegisters += resultRegister
+                } else {
+                    entryRegisters.remove(resultRegister)
                 }
             }
         } else {
-            updateObjectAliases(instruction, valueRegisters)
+            updateObjectAliases(instruction, entryRegisters)
         }
     }
     return consumerIndices.size == 1
