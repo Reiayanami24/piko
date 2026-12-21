@@ -2,7 +2,7 @@ package app.crimera.patches.newx.models
 
 import app.crimera.patches.common.ApkScoped
 import app.crimera.patches.common.requireExactlyOne
-import app.crimera.patches.common.scopedMatchAll
+import app.crimera.patches.common.scopedMatchAllOrNull
 import app.crimera.patches.common.valueReachesRegister
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.misc.postdetails.resolveToStringFieldFollowingLabel
@@ -36,8 +36,24 @@ private const val LIST_DESCRIPTOR = "Ljava/util/List;"
 private const val ITERABLE_DESCRIPTOR = "Ljava/lang/Iterable;"
 private const val X_PACKAGE_SCOPE = "Lcom/x/"
 
+// Up to X 12.51 R8 repackaged kotlinx.collections.immutable's `toImmutableList` helper under the
+// com.x tree (e.g. com.x.ui.common.text); from 12.52 the helper is kept under its original
+// kotlinx.collections.immutable package instead. Search both scopes and let the structural filter
+// in patchTimelineModelBridges (one instance-of of the return type plus one Iterable->List
+// fallback on the same class) pick the real converter.
+private const val KOTLINX_IMMUTABLE_SCOPE = "Lkotlinx/collections/immutable/"
+
 private object TimelineItemsImmutableListConverterFingerprint : Fingerprint(
     definingClass = X_PACKAGE_SCOPE,
+    parameters = listOf(ITERABLE_DESCRIPTOR),
+    custom = { method, _ ->
+        AccessFlags.STATIC.isSet(method.accessFlags) &&
+            method.returnType.startsWith("Lkotlinx/collections/immutable/")
+    },
+)
+
+private object TimelineItemsImmutableListConverterKotlinxFingerprint : Fingerprint(
+    definingClass = KOTLINX_IMMUTABLE_SCOPE,
     parameters = listOf(ITERABLE_DESCRIPTOR),
     custom = { method, _ ->
         AccessFlags.STATIC.isSet(method.accessFlags) &&
@@ -333,7 +349,9 @@ private fun resolveTimelineModels(): ResolvedNewXTimelineModels {
 
 private fun patchTimelineModelBridges(models: ResolvedNewXTimelineModels) {
     // Resolve public fields and generated getters into one stable extension-facing contract.
-    val immutableListMatches = TimelineItemsImmutableListConverterFingerprint.scopedMatchAll()
+    val immutableListMatches =
+        TimelineItemsImmutableListConverterFingerprint.scopedMatchAllOrNull().orEmpty() +
+            TimelineItemsImmutableListConverterKotlinxFingerprint.scopedMatchAllOrNull().orEmpty()
     val immutableListConverterCandidates = immutableListMatches.mapNotNull { match ->
         val method = match.originalMethod
         val instructions = method.implementation?.instructions?.toList() ?: return@mapNotNull null
