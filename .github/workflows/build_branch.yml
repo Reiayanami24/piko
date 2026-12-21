@@ -60,9 +60,16 @@ jobs:
           TAG="newx-custom-v1"
           # Clean up the old auto prerelease name if present.
           gh release delete "branch-${REF_NAME//\//-}" --yes --cleanup-tag || true
-          gh release delete "$TAG" --yes --cleanup-tag || true
-          gh release create "$TAG" newx-custom-patches.mpp \
-            --latest \
-            --title "NewX Custom Patches — X 12.48.1" \
-            --notes-file release-notes.md \
-            --target "${SHA}"
+          # Idempotent publish: update the asset on the existing release, or create it if missing.
+          # Avoids the delete-then-create race that fails with "a release with the same tag name
+          # already exists" when a prior run left the tag behind after a transient GitHub API error.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" newx-custom-patches.mpp --clobber
+            gh release edit "$TAG" --notes-file release-notes.md || true
+          else
+            gh release create "$TAG" newx-custom-patches.mpp \
+              --latest \
+              --title "NewX Custom Patches — X 12.53" \
+              --notes-file release-notes.md \
+              --target "${SHA}"
+          fi
