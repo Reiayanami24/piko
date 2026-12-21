@@ -27,7 +27,6 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
-import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
@@ -48,7 +47,7 @@ private val inlineComposerSlotFingerprint =
     )
 
 internal data class MediaInlineComposerFactoryGate(
-    val ifEqzIndex: Int,
+    val insertionIndex: Int,
     val factoryRegister: Int,
 )
 
@@ -56,13 +55,6 @@ internal fun resolveMediaInlineComposerFactoryGate(
     ownerType: String,
     instructions: List<Instruction>,
 ): MediaInlineComposerFactoryGate {
-    val offsets = IntArray(instructions.size)
-    var runningOffset = 0
-    for (index in instructions.indices) {
-        offsets[index] = runningOffset
-        runningOffset += instructions[index].codeUnits
-    }
-
     val stringIndex =
         requireExactlyOne(
             "Media $INLINE_COMPOSER_SLOT_TAG string",
@@ -73,35 +65,29 @@ internal fun resolveMediaInlineComposerFactoryGate(
             },
         ) { "index=$it" }
 
-    val candidates = mutableListOf<MediaInlineComposerFactoryGate>()
-    for (ifIdx in 0 until stringIndex) {
-        val ifInsn = instructions[ifIdx]
-        if (ifInsn.opcode != Opcode.IF_EQZ) continue
-        val targetOffset = offsets[ifIdx] + (ifInsn as OffsetInstruction).codeOffset
-        if (targetOffset <= offsets[stringIndex]) continue
-
-        val factoryReg = (ifInsn as OneRegisterInstruction).registerA
-        val hasProvenFactoryLoad =
-            (0 until ifIdx).any { igetIdx ->
-                val iget = instructions[igetIdx]
-                if (iget.opcode != Opcode.IGET_OBJECT) return@any false
-                val field = (iget as? ReferenceInstruction)?.reference as? FieldReference ?: return@any false
-                field.definingClass == ownerType &&
-                    field.type.startsWith(COMPOSER_PACKAGE_PREFIX) &&
-                    instructions.valueReachesRegister(
-                        igetIdx,
-                        (iget as TwoRegisterInstruction).registerA,
-                        ifIdx,
-                        factoryReg,
-                    )
-            }
-        if (hasProvenFactoryLoad) {
-            candidates += MediaInlineComposerFactoryGate(ifEqzIndex = ifIdx, factoryRegister = factoryReg)
+    // The media viewer loads its minimal-composer factory field before building the
+    // inline-composer-slot. Up to X 12.51 a following if-eqz skipped the slot when that factory was
+    // null; from 12.52 the null-check moved into the (lazy) slot-content composable, which still
+    // treats a null factory as "no composer" (the field stays nullable and is null-checked
+    // elsewhere in the app). In both shapes, nulling the factory right after it is loaded
+    // reproduces the app's own no-composer path, so anchor on the single factory field load that
+    // precedes the slot tag. On 12.51 and earlier that load is immediately followed by the if-eqz,
+    // so the insertion point (and resulting behaviour) is unchanged there.
+    val factoryLoads =
+        (0 until stringIndex).mapNotNull { index ->
+            val iget = instructions[index]
+            if (iget.opcode != Opcode.IGET_OBJECT) return@mapNotNull null
+            val field = (iget as? ReferenceInstruction)?.reference as? FieldReference ?: return@mapNotNull null
+            if (field.definingClass != ownerType) return@mapNotNull null
+            if (!field.type.startsWith(COMPOSER_PACKAGE_PREFIX)) return@mapNotNull null
+            MediaInlineComposerFactoryGate(
+                insertionIndex = index + 1,
+                factoryRegister = (iget as TwoRegisterInstruction).registerA,
+            )
         }
-    }
 
-    return requireExactlyOne("NewX media inline-composer factory gate", candidates.distinct()) {
-        "ifEqzIndex=${it.ifEqzIndex}, reg=v${it.factoryRegister}"
+    return requireExactlyOne("NewX media inline-composer factory gate", factoryLoads.distinct()) {
+        "insertionIndex=${it.insertionIndex}, reg=v${it.factoryRegister}"
     }
 }
 
@@ -343,7 +329,7 @@ val newXHidePostReplyBarPatch =
                     "Media inline-composer factory register out of 4-bit range: v${gate.factoryRegister}",
                 )
             }
-            expandedMediaInit.insertHook(index = gate.ifEqzIndex, relocateBranchTargets = true) {
+            expandedMediaInit.insertHook(index = gate.insertionIndex, relocateBranchTargets = true) {
                 constString(mediaSettingRegister, hidePostReplyBar.id)
                 invokeStatic(
                     methodReference(
