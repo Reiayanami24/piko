@@ -659,15 +659,9 @@ private fun Method.hasInlineActionCollectionResultFlow(
     if (elementCastIndices.size != 1) return false
 
     val (elementCastIndex, elementRegister) = elementCastIndices.single()
-    // Track every register that holds an inline-action entry (the resolved model type) across the
-    // rest of the presenter, then require exactly one ArrayList.add of such an entry. Seed with the
-    // element cast out of the iterator and additionally treat the result of any entry-type-returning
-    // call as an entry: up to X 12.51 the presenter threaded the iterated element straight into a
-    // single copy factory, but from 12.52 it reads the element's fields, rebuilds a fresh entry
-    // (new-instance + <init>) and runs it through a chain of copy factories before adding it, so the
-    // original cast register is overwritten and following it alone no longer reaches the add. A
-    // move-result that is not an entry drops its register so reused registers cannot match the add.
-    val entryRegisters = linkedSetOf(elementRegister)
+    val valueRegisters = linkedSetOf(elementRegister)
+    val replacementRegisters = mutableSetOf<Int>()
+    val pendingEntryResults = mutableMapOf<Int, Int>()
     val consumerIndices = mutableListOf<Int>()
     for (index in elementCastIndex + 1 until methodInstructions.size) {
         val instruction = methodInstructions[index]
@@ -681,29 +675,61 @@ private fun Method.hasInlineActionCollectionResultFlow(
                 reference.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/Object;") &&
                 reference.returnType == "Z" &&
                 arguments.size == 2 &&
-                arguments[1] in entryRegisters
+                arguments[1] in valueRegisters
         ) {
             consumerIndices += index
+        }
+
+        if (
+            reference != null &&
+                reference.returnType == elementType &&
+                arguments.any { it in valueRegisters }
+        ) {
+            moveResultObjectRegister(index)?.let { resultRegister ->
+                pendingEntryResults[index + 1] = resultRegister
+            }
         }
 
         if (instruction.opcode == Opcode.MOVE_RESULT_OBJECT) {
             val resultRegister = (instruction as? OneRegisterInstruction)?.registerA
             if (resultRegister != null) {
-                val producerReturnType = methodInstructions.getOrNull(index - 1)
-                    ?.getReference<MethodReference>()
-                    ?.returnType
-                if (producerReturnType == elementType) {
-                    entryRegisters += resultRegister
-                } else {
-                    entryRegisters.remove(resultRegister)
+                valueRegisters.remove(resultRegister)
+                replacementRegisters.remove(resultRegister)
+                if (pendingEntryResults.remove(index) == resultRegister) {
+                    valueRegisters += resultRegister
                 }
             }
+        } else if (instruction.opcode == Opcode.NEW_INSTANCE &&
+            instruction.getReference<TypeReference>()?.type == elementType
+        ) {
+            // 12.52+ builds the Dislike replacement entry in a scratch register and then moves it
+            // into the element register; only that move keeps the replacement in the value flow.
+            // Through 12.50 the entry is rebuilt in place in an already tracked register.
+            (instruction as? OneRegisterInstruction)?.registerA
+                ?.takeIf { it !in valueRegisters }
+                ?.let(replacementRegisters::add)
+        } else if (instruction.isObjectMove() &&
+            (instruction as TwoRegisterInstruction).registerB in replacementRegisters &&
+            instruction.registerA in valueRegisters
+        ) {
+            replacementRegisters.remove(instruction.registerB)
         } else {
-            updateObjectAliases(instruction, entryRegisters)
+            updateObjectAliases(instruction, valueRegisters)
+            if (instruction.opcode.setsRegister()) {
+                (instruction as? OneRegisterInstruction)?.registerA?.let { dest ->
+                    replacementRegisters.remove(dest)
+                    if (instruction.opcode.setsWideRegister()) {
+                        replacementRegisters.remove(dest + 1)
+                    }
+                }
+            }
         }
     }
     return consumerIndices.size == 1
 }
+
+private fun Instruction.isObjectMove(): Boolean =
+    opcode == Opcode.MOVE_OBJECT || opcode == Opcode.MOVE_OBJECT_FROM16 || opcode == Opcode.MOVE_OBJECT_16
 
 private fun updateObjectAliases(
     instruction: Instruction,

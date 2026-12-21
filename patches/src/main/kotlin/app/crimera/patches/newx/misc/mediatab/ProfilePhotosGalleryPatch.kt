@@ -18,6 +18,7 @@ import app.crimera.patches.settings.settingStrings
 import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
 import app.crimera.patches.common.scopedMatchAll
 import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.checkCast
 import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.crimera.bytecode.Block
@@ -533,18 +534,13 @@ private fun resolvePagingEvent(classDefs: List<ClassDef>): ResolvedPagingEvent {
                 // The scroll state (LazyListState) is obfuscated too; match it by the
                 // stable lazy scope instead of its release-specific short name. The
                 // lazy/grid state lives deeper and is excluded by the direct-scope check.
-                // X 12.52+ reorders these Compose parameters (the state interface, lazy scope,
-                // Function2, Composer and change-flags int now appear in a different order), so match
-                // the parameter set rather than fixed positions. The base fingerprint already limits
-                // candidates to methods that call the state interface, which excludes the sibling
-                // scroll-effect wrapper that shares this signature but never reads the paginator state.
+                // 12.53 R8 reorders the parameters, so only their roles are compared.
                 val parameters = method.parameterDescriptors()
+                val lazyStates = parameters.filter { isDirectDescriptorInScope(it, COMPOSE_LAZY_SCOPE) }
                 parameters.size == 5 &&
-                    parameters.count { it == stateInterface.type } == 1 &&
-                    parameters.count { isDirectDescriptorInScope(it, COMPOSE_LAZY_SCOPE) } == 1 &&
-                    parameters.count { it == FUNCTION2 } == 1 &&
-                    parameters.count { it == COMPOSER } == 1 &&
-                    parameters.count { it == INT_DESCRIPTOR } == 1
+                    lazyStates.size == 1 &&
+                    parameters.toSet() ==
+                    setOf(stateInterface.type, lazyStates.single(), FUNCTION2, COMPOSER, INT_DESCRIPTOR)
             }
     val nativeTrigger =
         requireExactlyOne("NewX native bottom paginator scroll trigger", nativeTriggerCandidates)
@@ -1113,13 +1109,9 @@ private fun resolveNativePhotoViewerTarget(
                     .filter { method ->
                         if (method.name != "<init>") return@filter false
                         val parameters = method.parameterTypes.map(CharSequence::toString)
-                        // Semantic prefix + trailing default-mask int; the auxiliary parameters
-                        // between the three strings and the mask are adapted, not matched. These
-                        // were primitives (e.g. the Boolean added in 12.41), but from X 12.52 the
-                        // destination also gains an object auxiliary parameter (com.x.models.*), so
-                        // accept object/array references here as well. The emitter defaults every
-                        // auxiliary parameter (const 0 / null) and sets the mask, matching how the
-                        // app's own full-viewer call site builds this route.
+                        // Semantic prefix + trailing default-mask int; auxiliary primitive
+                        // parameters (e.g. the Boolean added in 12.41) and nullable models
+                        // (added in 12.52) are adapted, not matched.
                         parameters.size >= 7 &&
                             parameters[0] == JAVA_LIST &&
                             parameters[1] == INT_DESCRIPTOR &&
@@ -1129,7 +1121,7 @@ private fun resolveNativePhotoViewerTarget(
                             parameters[5] == STRING &&
                             parameters.last() == INT_DESCRIPTOR &&
                             parameters.subList(6, parameters.size - 1).all {
-                                it in INT_LIKE_PRIMITIVES || it.startsWith("L") || it.startsWith("[")
+                                it in INT_LIKE_PRIMITIVES || it.startsWith("L")
                             }
                     }
                     .forEach { constructor ->
@@ -1403,7 +1395,7 @@ private fun Block.itemClickViewerInstructions(
     constInt(4, 0)
     constInt(5, 0)
     constInt(6, 0)
-    // Auxiliary primitive constructor parameters (between the strings and the mask) default to 0.
+    // Auxiliary constructor parameters (between the strings and the mask) default to 0 / null.
     for (extra in 7 until event.routeParameterCount) constInt(extra, 0)
     constInt(event.routeParameterCount, event.viewerFlags)
     invokeDirect(
@@ -1570,8 +1562,14 @@ private fun resolveItemClickViewerTargets(
         type != itemEvent.eventType &&
             classDefByOrNull(type)?.let { AccessFlags.INTERFACE.isSet(it.accessFlags) } == true
     }.toSet()
+    // A dispatcher can delegate the field read to a separate method, so find casts independently.
+    val dispatcherClasses = Fingerprint(
+        isStatic = false,
+        returnType = VOID_DESCRIPTOR,
+        filters = listOf(checkCast(itemEvent.eventType)),
+    ).matchAllOrNull().orEmpty().map { it.originalClassDef }.distinctBy { it.type }
     val requiredDispatcherOwners = resolveRequiredItemEventDispatcherOwners(
-        classDefs = classDefs,
+        classDefs = dispatcherClasses,
         itemEventType = itemEvent.eventType,
         eventInterfaces = eventInterfaces,
         navigationOwner = navigationOwner,

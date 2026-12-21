@@ -11,6 +11,7 @@ import app.crimera.patches.newx.models.fieldForToStringLabel
 import app.crimera.patches.newx.models.ModelFieldAccessor
 import app.crimera.patches.newx.models.readModelAccessor
 import app.crimera.patches.newx.models.resolvedNewXTimelineModels
+import app.crimera.patches.newx.models.resolvedNewXPostModels
 import app.crimera.patches.newx.models.resolveFieldAccessor
 import app.crimera.patches.newx.premium.NewXVideoTabDownloadHandlerFingerprint
 import app.crimera.patches.newx.settings.Categories
@@ -58,6 +59,10 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 private const val EXTENSION = "Lapp/morphe/extension/newx/misc/NativeDownloadRouter;"
 private const val NATIVE_DOWNLOAD_ROUTE =
     "$EXTENSION->route(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z"
+private const val CONTEXTUAL_POST_DOWNLOAD_ROUTE =
+    "$EXTENSION->routeContextualPost(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z"
+private const val OFFLINE_VIDEO_FALLBACK = "offline_videos_download_fallback"
+internal const val SUSPEND_LAMBDA_DESCRIPTOR = "Lkotlin/coroutines/jvm/internal/SuspendLambda;"
 private const val REDIRECT_SETTING = "newx.content.inline_download.redirect_native"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
@@ -85,12 +90,24 @@ private object DownloadMimeResolverFingerprint : Fingerprint(
     custom = { method, _ -> AccessFlags.STATIC.isSet(method.accessFlags) },
 )
 
+/**
+ * The gallery viewer's save handler: the void method that falls back to the offline-video upsell
+ * and otherwise launches the save coroutine. Owner, name and parameter list are not constrained.
+ */
+private object GalleryViewerSaveHandlerFingerprint : Fingerprint(
+    returnType = "V",
+    filters = listOf(string(OFFLINE_VIDEO_FALLBACK)),
+    custom = { method, _ -> !AccessFlags.STATIC.isSet(method.accessFlags) },
+)
+
 private data class ResolvedNewXNativeDownloader(
     val descriptor: String,
     val mimeResolver: MethodReference,
     val postField: FieldReference,
     val videoDownload: MutableMethod,
     val nativeDispatchIndex: Int,
+    /** The static DownloadManager dispatch shared by the timeline, video-tab and gallery handlers. */
+    val nativeDispatch: MethodReference,
     /** The watermarked-video dispatch shared by the timeline and the video-tab handlers. */
     val watermarkedDispatch: MethodReference,
     val photoDownload: MutableMethod,
@@ -136,8 +153,9 @@ val newXNativeDownloadRedirectPatch =
     patch(
         name = "NewX: Redirect downloads to chosen folder",
         description =
-            "Saves media downloaded with NewX's own download buttons into the folders chosen " +
-                "for the download feature, using the configured filename template.",
+            "Saves media downloaded with NewX's own download buttons, including the gallery " +
+                "viewer's Save button, into the folders chosen for the download feature, using " +
+                "the configured filename template.",
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
@@ -170,9 +188,15 @@ val newXNativeDownloadRedirectPatch =
                     add(resolveVideoDownloadHook(downloader))
                     addAll(resolveVideoTabHooks(downloader, postDescriptor))
                 }
+            val gallerySite = resolveGalleryViewerSaveHook(downloader)
+            // Every site is resolved before any method is mutated, so drift fails without partial edits.
+            if (hooks.any { hook -> hook.method.toString() == gallerySite.method.toString() }) {
+                throw PatchException("NewX gallery save arm unexpectedly shares a method with another download hook: $gallerySite")
+            }
             // Installs mutate the instruction list; later hooks in the same method must land
             // first so earlier insertion indexes stay valid.
             hooks.sortedByDescending(NativeDownloadHook::insertionIndex).forEach(NativeDownloadHook::install)
+            gallerySite.install()
         }
     }
 
@@ -230,6 +254,7 @@ private fun resolveNativeDownloader(): ResolvedNewXNativeDownloader {
         postField = postField,
         videoDownload = videoDownload,
         nativeDispatchIndex = nativeDispatch.first,
+        nativeDispatch = nativeDispatch.second,
         watermarkedDispatch = watermarkedDispatch,
         photoDownload = photoDownload,
     )
@@ -481,6 +506,7 @@ private fun resolveVideoTabPost(
         watermarkedDispatch = watermarkedDispatch,
         watermarkedDispatchIndex = watermarkedDispatchIndex,
         classFor = { type -> classDefByOrNull(type) },
+        handlerMethods = handlerClass.methods,
     )
     val postAccessor = mutableClassDefBy(tuple.containerField.type).resolveFieldAccessor(
         tuple.postField,
@@ -511,6 +537,7 @@ internal fun resolveVideoTabPostTuple(
     watermarkedDispatch: MethodReference,
     watermarkedDispatchIndex: Int,
     classFor: (String) -> ClassDef?,
+    handlerMethods: Collection<Method> = emptyList(),
 ): ResolvedVideoTabPostTuple {
     val instructions = method.implementation?.instructions?.toList()
         ?: throw PatchException("NewX video-tab handler has no implementation: $method")
@@ -596,9 +623,165 @@ internal fun resolveVideoTabPostTuple(
             }
         }
     }
+    if (candidatePaths.isNotEmpty() || handlerMethods.isEmpty()) {
+        return requireExactlyOne(
+            "NewX video-tab post source on watermarked download path in $method",
+            candidatePaths,
+        )
+    }
+    // 12.49+ extracts the download body into a helper on the same controller class that receives
+    // the canonical post as a parameter from the event dispatcher's ProgressEvent wrapper field.
+    return resolveExtractedVideoTabPostTuple(
+        method = method,
+        instructions = instructions,
+        instanceFields = instanceFields,
+        handlerMethods = handlerMethods,
+        postDescriptor = postDescriptor,
+        postResultField = postResultField,
+        postMetadataCalls = postMetadataCalls,
+        watermarkedDispatchIndex = watermarkedDispatchIndex,
+        classFor = classFor,
+    )
+}
+
+private fun resolveExtractedVideoTabPostTuple(
+    method: Method,
+    instructions: List<Instruction>,
+    instanceFields: Collection<Field>,
+    handlerMethods: Collection<Method>,
+    postDescriptor: String,
+    postResultField: FieldReference,
+    postMetadataCalls: List<Pair<Int, MethodReference>>,
+    watermarkedDispatchIndex: Int,
+    classFor: (String) -> ClassDef?,
+): ResolvedVideoTabPostTuple {
+    val paramTypes = method.parameterTypes.map(CharSequence::toString)
+    val paramRegisters = paramTypes.runningFold(method.p0Register + 1) { reg, type ->
+        reg + if (type == "J" || type == "D") 2 else 1
+    }
+    val metadataParamTuples = postMetadataCalls.flatMap { (metadataCallIndex, metadataCall) ->
+        val metadataPostType = metadataCall.parameterTypes[1].toString()
+        val metadataPostReg = instructions[metadataCallIndex].registersUsed[1]
+        val metadataResultIndex = metadataCallIndex + 1
+        if (instructions.getOrNull(metadataResultIndex)?.opcode != Opcode.MOVE_RESULT_OBJECT) {
+            return@flatMap emptyList()
+        }
+        val metadataResultReg = (instructions[metadataResultIndex] as OneRegisterInstruction).registerA
+        val watermarkedPayloadReg = instructions[watermarkedDispatchIndex].registersUsed.getOrNull(3)
+            ?: return@flatMap emptyList()
+        if (!method.provesValueFromInstructionOnSourcePaths(
+                metadataResultIndex,
+                metadataResultReg,
+                watermarkedDispatchIndex,
+                watermarkedPayloadReg,
+            )
+        ) {
+            return@flatMap emptyList()
+        }
+        paramTypes.indices.mapNotNull { paramIndex ->
+            if (paramTypes[paramIndex] != metadataPostType) return@mapNotNull null
+            val paramReg = paramRegisters[paramIndex]
+            if (!method.provesParameterValue(metadataCallIndex, metadataPostReg, paramReg)) {
+                return@mapNotNull null
+            }
+            paramIndex to metadataPostType
+        }
+    }.distinct()
+    val (postParamIndex, canonicalPostType) = requireExactlyOne(
+        "NewX extracted video-tab canonical post parameter in $method",
+        metadataParamTuples,
+    )
+
+    val wrapperCandidates = instanceFields.mapNotNull { field ->
+        if (!field.type.startsWith("L")) return@mapNotNull null
+        val wrapperClass = classFor(field.type) ?: return@mapNotNull null
+        val wrapperToStrings = requireAtMostOne(
+            "ProgressEvent formatter in ${field.type}",
+            wrapperClass.methods.filter { candidate ->
+                candidate.name == "toString" && candidate.parameterTypes.isEmpty() &&
+                    candidate.returnType == STRING_DESCRIPTOR &&
+                    candidate.implementation?.instructions?.any { instruction ->
+                        instruction.getReference<StringReference>()?.string == "ProgressEvent(event="
+                    } == true &&
+                    candidate.implementation?.instructions?.any { instruction ->
+                        instruction.getReference<StringReference>()?.string == ", post="
+                    } == true
+            },
+        ) ?: return@mapNotNull null
+        val wrapperPostField = wrapperToStrings.fieldForToStringLabel(", post=")
+        if (wrapperPostField.type != postDescriptor) return@mapNotNull null
+        val accessors = wrapperClass.methods.filter { candidate ->
+            isCanonicalPostAccessor(candidate, wrapperPostField, postResultField, canonicalPostType)
+        }
+        Triple(field, wrapperPostField, accessors)
+    }
+
+    val resolvedTuples = buildList {
+        for (caller in handlerMethods) {
+            if (caller.toString() == method.toString()) continue
+            val callerCode = caller.implementation?.instructions?.toList() ?: continue
+            val helperCalls = callerCode.indices.filter { index ->
+                val insn = callerCode[index]
+                insn.opcode in setOf(
+                    Opcode.INVOKE_VIRTUAL,
+                    Opcode.INVOKE_VIRTUAL_RANGE,
+                    Opcode.INVOKE_DIRECT,
+                    Opcode.INVOKE_DIRECT_RANGE,
+                ) && insn.getReference<MethodReference>()?.toString() == method.toString()
+            }
+            for (helperCallIndex in helperCalls) {
+                val callArgs = callerCode[helperCallIndex].registersUsed
+                val receiverArg = callArgs.firstOrNull() ?: continue
+                val postArg = callArgs.getOrNull(1 + postParamIndex) ?: continue
+                if (!caller.provesParameterValue(helperCallIndex, receiverArg, caller.p0Register)) continue
+                for ((containerField, wrapperPostField, accessors) in wrapperCandidates) {
+                    val hasProvenFlow = callerCode.indices.any { readIndex ->
+                        if (readIndex >= helperCallIndex || callerCode[readIndex].opcode != Opcode.IGET_OBJECT) {
+                            return@any false
+                        }
+                        val readInsn = callerCode[readIndex] as? TwoRegisterInstruction ?: return@any false
+                        if (readInsn.getReference<FieldReference>()?.toString() != containerField.toString()) {
+                            return@any false
+                        }
+                        if (!caller.provesParameterValue(readIndex, readInsn.registerB, caller.p0Register)) {
+                            return@any false
+                        }
+                        val wrapperReg = readInsn.registerA
+                        // Look for an accessor call on the read wrapper whose result reaches the helper's post arg.
+                        ((readIndex + 1) until helperCallIndex).any { accIndex ->
+                            val accInsn = callerCode[accIndex]
+                            val accRef = accInsn.getReference<MethodReference>() ?: return@any false
+                            if (accessors.none { it.toString() == accRef.toString() }) return@any false
+                            val accReceiver = accInsn.registersUsed.firstOrNull() ?: return@any false
+                            val accResultIndex = accIndex + 1
+                            if (callerCode.getOrNull(accResultIndex)?.opcode != Opcode.MOVE_RESULT_OBJECT) {
+                                return@any false
+                            }
+                            val accResultReg = (callerCode[accResultIndex] as OneRegisterInstruction).registerA
+                            caller.provesValueFromInstructionOnSourcePaths(
+                                readIndex,
+                                wrapperReg,
+                                accIndex,
+                                accReceiver,
+                            ) && caller.provesValueFromInstructionOnSourcePaths(
+                                accResultIndex,
+                                accResultReg,
+                                helperCallIndex,
+                                postArg,
+                            )
+                        }
+                    }
+                    if (hasProvenFlow) {
+                        add(ResolvedVideoTabPostTuple(containerField, wrapperPostField))
+                    }
+                }
+            }
+        }
+    }.distinctBy { "${it.containerField}->${it.postField}" }
+
     return requireExactlyOne(
-        "NewX video-tab post source on watermarked download path in $method",
-        candidatePaths,
+        "NewX extracted video-tab post source for $method",
+        resolvedTuples,
     )
 }
 
@@ -891,7 +1074,7 @@ private fun List<Instruction>.isCanonicalPostProducer(
 ): Boolean {
     val armIndices = (guardIndex + 1 until gotoIndex).toList()
     if (armIndices.isEmpty() || armIndices.any { index -> this[index].opcode !in PRODUCER_OPCODES }) return false
-    val calls = armIndices.filter { index -> this[index].opcode in INVOKE_OPCODES }
+    val calls = armIndices.filter { index -> this[index].opcode in ACCESSOR_INVOKE_OPCODES }
     val results = armIndices.filter { index -> this[index].opcode == Opcode.MOVE_RESULT_OBJECT }
     val fieldReads = armIndices.filter { index -> this[index].opcode == Opcode.IGET_OBJECT }
     val casts = armIndices.filter { index -> this[index].opcode == Opcode.CHECK_CAST }
@@ -953,7 +1136,7 @@ private fun List<Instruction>.isCanonicalPostProducer(
     return valueReachesRegister(finalIndex, finalRegister, gotoIndex, metadataPostRegister)
 }
 
-private val INVOKE_OPCODES = setOf(
+internal val ACCESSOR_INVOKE_OPCODES = setOf(
     Opcode.INVOKE_VIRTUAL,
     Opcode.INVOKE_VIRTUAL_RANGE,
     Opcode.INVOKE_INTERFACE,
@@ -979,7 +1162,7 @@ private val GOTO_OPCODES = setOf(Opcode.GOTO, Opcode.GOTO_16, Opcode.GOTO_32)
 
 private val BRANCH_OPCODES = IF_OPCODES + GOTO_OPCODES
 
-private val SWITCH_OPCODES = setOf(Opcode.PACKED_SWITCH, Opcode.SPARSE_SWITCH)
+internal val SWITCH_OPCODES = setOf(Opcode.PACKED_SWITCH, Opcode.SPARSE_SWITCH)
 
 /** Reads and object moves allowed between the source read and the nullable guard. */
 private val STRAIGHT_LINE_OPCODES = OBJECT_MOVE_OPCODES + setOf(
@@ -993,7 +1176,7 @@ private val STRAIGHT_LINE_OPCODES = OBJECT_MOVE_OPCODES + setOf(
 )
 
 /** The success arm may only hold object moves around the essential producer operations. */
-private val PRODUCER_OPCODES = OBJECT_MOVE_OPCODES + INVOKE_OPCODES + setOf(
+private val PRODUCER_OPCODES = OBJECT_MOVE_OPCODES + ACCESSOR_INVOKE_OPCODES + setOf(
     Opcode.MOVE_RESULT_OBJECT,
     Opcode.IGET_OBJECT,
     Opcode.CHECK_CAST,
@@ -1136,4 +1319,74 @@ private fun app.crimera.bytecode.Block.moveToScratchIfHigh(
     val scratch = scratchRegister()
     move(scratch, register, type)
     return scratch
+}
+
+/**
+ * The gallery viewer's Save button runs after the viewer's own paywall and free-download checks,
+ * inside the coroutine the save handler launches. Its download branch resolves the same URL and
+ * MIME type and calls the same dispatches as the timeline downloader, so it is hooked there rather
+ * than at the handler's entry.
+ */
+private fun resolveGalleryViewerSaveHook(downloader: ResolvedNewXNativeDownloader): GalleryViewerSaveSite {
+    val host =
+        requireExactlyOne(
+            "NewX gallery viewer save handler",
+            GalleryViewerSaveHandlerFingerprint.scopedMatchAll(),
+        ).method
+    return resolveGalleryViewerSaveSite(
+        host = host,
+        watermarkedDispatch = downloader.watermarkedDispatch,
+        nativeDispatch = downloader.nativeDispatch,
+        watermarkFlag = WATERMARKED_DOWNLOAD_FLAG,
+        contextualPostDescriptor = resolvedNewXPostModels().contextualPostDescriptor,
+        // Only coroutine classes can hold the hooked arm; they are resolved mutable so the
+        // indices match the method the hook is inserted into. Other classes are only inspected.
+        classFor = { type ->
+            classDefByOrNull(type)?.let { classDef ->
+                if (classDef.superclass == SUSPEND_LAMBDA_DESCRIPTOR) mutableClassDefBy(type) else classDef
+            }
+        },
+    )
+}
+
+/**
+ * Routes the viewer save with the contextual post the viewer shows. When the router takes the
+ * download, the arm returns the `Unit` it returns after either dispatch; otherwise the stock branch
+ * (toast, watermarked or native dispatch) runs untouched.
+ */
+private fun GalleryViewerSaveSite.install() {
+    val mutableMethod =
+        method as? MutableMethod
+            ?: throw PatchException("NewX gallery save arm was not resolved on a mutable class: $method")
+    mutableMethod.insertHook(
+        hookIndex,
+        excludedRegisters = listOf(urlRegister, mimeRegister, viewModelRegister),
+        relocateBranchTargets = true,
+    ) {
+        val postRegister = scratchRegister()
+        val workRegister = scratchRegister()
+        move(postRegister, viewModelRegister, OBJECT_DESCRIPTOR)
+        checkCast(postRegister, postContainerField.definingClass)
+        iget(postRegister, postRegister, postContainerField)
+        ifEqz(postRegister, Target.Original)
+        if (postContainerField.type != postAccessor.definingClass) {
+            checkCast(postRegister, postAccessor.definingClass)
+        }
+        if (postAccessorIsInterface) {
+            invokeInterface(postAccessor, postRegister)
+        } else {
+            invokeVirtual(postAccessor, postRegister)
+        }
+        moveResult(postRegister, postAccessor.returnType)
+        invokeStatic(
+            methodReference(CONTEXTUAL_POST_DOWNLOAD_ROUTE),
+            postRegister,
+            moveToScratchIfHigh(urlRegister, STRING_DESCRIPTOR),
+            moveToScratchIfHigh(mimeRegister, STRING_DESCRIPTOR),
+        )
+        moveResult(workRegister, "Z")
+        ifEqz(workRegister, Target.Original)
+        sget(postRegister, KOTLIN_UNIT_FIELD)
+        returnObject(postRegister)
+    }
 }
