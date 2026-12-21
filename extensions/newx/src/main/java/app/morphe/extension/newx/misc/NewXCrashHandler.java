@@ -92,18 +92,6 @@ public final class NewXCrashHandler implements Thread.UncaughtExceptionHandler {
     public void uncaughtException(Thread thread, Throwable throwable) {
         try {
             File report = saveCrashReport(context, throwable);
-            // Export immediately, not only on the next launch: a boot crash may re-crash before the
-            // next launch can re-surface the pending report, so write the trace out now while the
-            // process is still alive. Downloads (MediaStore) is the primary, user-reachable copy;
-            // the app's external files dir is a fallback a file manager / USB can still reach.
-            try {
-                exportToDownloads(context, report);
-            } catch (Throwable ignored) {
-            }
-            try {
-                exportToExternalFiles(context, report);
-            } catch (Throwable ignored) {
-            }
             showToast(context, "Piko crash log saved: " + report.getName());
             showCrashNotification(context, report);
         } catch (Throwable ignored) {
@@ -373,20 +361,6 @@ public final class NewXCrashHandler implements Thread.UncaughtExceptionHandler {
         } catch (Throwable ignored) {
             return "Unavailable";
         }
-    }
-
-    /**
-     * Fallback copy to the app's external files dir
-     * ({@code /Android/data/com.twitter.android/files/}). Not as reachable as Downloads on recent
-     * Android, but a USB connection or the system Files app can still retrieve it if the MediaStore
-     * export is blocked on a given device.
-     */
-    private static void exportToExternalFiles(Context context, File report) throws IOException {
-        File dir = context.getExternalFilesDir(null);
-        if (dir == null) return;
-        String content = readBounded(report, MAX_REPORT_CHARS);
-        if (content == null) return;
-        writeBytes(new File(dir, report.getName()), content.getBytes(StandardCharsets.UTF_8));
     }
 
     private static void exportToDownloads(Context context, File report) throws IOException {
