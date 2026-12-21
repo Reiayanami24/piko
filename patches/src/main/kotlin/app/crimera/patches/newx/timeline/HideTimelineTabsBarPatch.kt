@@ -202,7 +202,6 @@ private fun Instruction.isTimelineTabsComposeCall(): Boolean {
 private fun String.isObjectDescriptor(): Boolean = startsWith('L') && endsWith(';')
 
 private fun List<Match>.requireTimelineTabsRenderers() {
-    val expectedVariantCounts = TIMELINE_TABS_LEADING_OBJECT_COUNTS.associateWith { 1 }
     val actualVariantCounts =
         groupingBy { match ->
             timelineTabsLeadingObjectCount(match.method.parameterTypes.map(CharSequence::toString))
@@ -214,9 +213,15 @@ private fun List<Match>.requireTimelineTabsRenderers() {
     val pagesDescriptors =
         mapNotNull { it.method.parameterTypes.firstOrNull()?.toString() }.distinct()
 
+    // The renderer historically shipped as two overloads (with and without the pager state); from
+    // X 12.52 only a single overload remains. Accept whichever variants are present rather than
+    // demanding one of each, as long as there is at least one, no variant appears more than once,
+    // every variant is a known leading-object count, and they share a single owner and pages type.
+    // The fingerprint's single com.x.ui.common.tabs compose call keeps these matches unambiguous.
     if (
-        size == expectedVariantCounts.values.sum() &&
-        actualVariantCounts == expectedVariantCounts &&
+        isNotEmpty() &&
+        actualVariantCounts.keys.all { it in TIMELINE_TABS_LEADING_OBJECT_COUNTS } &&
+        actualVariantCounts.values.all { it == 1 } &&
         owners.size == 1 &&
         pagesDescriptors.size == 1
     ) {
