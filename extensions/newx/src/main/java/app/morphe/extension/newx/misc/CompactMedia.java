@@ -33,7 +33,14 @@ public final class CompactMedia {
      */
     public static float clamp(float ratio) {
         float min = minAspectRatio();
-        if (min <= 0f || Float.isNaN(ratio)) {
+        if (min <= 0f) {
+            return ratio;
+        }
+        // Only ever touch a real, finite, positive aspect ratio. If a given renderer's read is not
+        // actually a width/height ratio (R8 can route an unexpected value here on a new X build),
+        // leaving it untouched avoids feeding a degenerate size into the native media/skia layer,
+        // which fails with no catchable Java exception. Also ignore absurd ratios defensively.
+        if (Float.isNaN(ratio) || Float.isInfinite(ratio) || ratio <= 0f || ratio > 100f) {
             return ratio;
         }
         return ratio < min ? min : ratio;
