@@ -533,13 +533,18 @@ private fun resolvePagingEvent(classDefs: List<ClassDef>): ResolvedPagingEvent {
                 // The scroll state (LazyListState) is obfuscated too; match it by the
                 // stable lazy scope instead of its release-specific short name. The
                 // lazy/grid state lives deeper and is excluded by the direct-scope check.
+                // X 12.52+ reorders these Compose parameters (the state interface, lazy scope,
+                // Function2, Composer and change-flags int now appear in a different order), so match
+                // the parameter set rather than fixed positions. The base fingerprint already limits
+                // candidates to methods that call the state interface, which excludes the sibling
+                // scroll-effect wrapper that shares this signature but never reads the paginator state.
                 val parameters = method.parameterDescriptors()
                 parameters.size == 5 &&
-                    parameters[0] == stateInterface.type &&
-                    isDirectDescriptorInScope(parameters[1], COMPOSE_LAZY_SCOPE) &&
-                    parameters[2] == FUNCTION2 &&
-                    parameters[3] == COMPOSER &&
-                    parameters[4] == INT_DESCRIPTOR
+                    parameters.count { it == stateInterface.type } == 1 &&
+                    parameters.count { isDirectDescriptorInScope(it, COMPOSE_LAZY_SCOPE) } == 1 &&
+                    parameters.count { it == FUNCTION2 } == 1 &&
+                    parameters.count { it == COMPOSER } == 1 &&
+                    parameters.count { it == INT_DESCRIPTOR } == 1
             }
     val nativeTrigger =
         requireExactlyOne("NewX native bottom paginator scroll trigger", nativeTriggerCandidates)
