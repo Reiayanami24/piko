@@ -56,8 +56,10 @@ private val TIMELINE_TABS_TAIL =
 // overlaps between variants after the flag band widened.
 private val TIMELINE_TABS_LEADING_OBJECT_COUNTS = 1..2
 
-// Boolean flag slots between the callback prefix and the trailing group.
-private const val TIMELINE_TABS_FLAG_COUNT = 3
+// Boolean flag slots between the callback prefix and the trailing group. The band widens between
+// releases (3 up to X 12.51, 5 from 12.52), so accept a range rather than a fixed count; the single
+// com.x.ui.common.tabs compose call required by isTimelineTabsRenderer keeps the match unique.
+private val TIMELINE_TABS_FLAG_COUNTS = 1..6
 
 private val TIMELINE_ADD_TAB_PARAMETERS =
     listOf(
@@ -175,7 +177,7 @@ private fun hasTimelineTabsParameters(
     val callbackStart = leadingObjects
     val flagStart = callbackStart + TIMELINE_TABS_CALLBACK_PREFIX.size
     val tailStart = parameters.size - TIMELINE_TABS_TAIL.size
-    if (tailStart - flagStart != TIMELINE_TABS_FLAG_COUNT) return false
+    if ((tailStart - flagStart) !in TIMELINE_TABS_FLAG_COUNTS) return false
     if (parameters.subList(callbackStart, flagStart) != TIMELINE_TABS_CALLBACK_PREFIX) return false
     if (parameters.subList(flagStart, tailStart).any { it != BOOLEAN_DESCRIPTOR }) return false
     return parameters.subList(tailStart, parameters.size) == TIMELINE_TABS_TAIL
