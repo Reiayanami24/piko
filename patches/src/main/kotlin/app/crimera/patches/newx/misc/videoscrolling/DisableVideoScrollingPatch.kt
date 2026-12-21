@@ -66,19 +66,60 @@ private val VERTICAL_PAGER_PARAMETERS_17 =
         "I",
     )
 
+// From the Compose bundled in X 12.52 the VerticalPager ABI gains one extra
+// `androidx.compose.foundation.pager` parameter before the content Function4 (the overflow/snap
+// position holder), shifting Function4/Composer/the trailing change-and-default ints down by one.
+// Everything up to and including the userScrollEnabled boolean (index 7) is unchanged, so only the
+// parameter list differs; the orientation filter, the index-9 role check and the patch body are
+// shared with the 17-parameter shape.
+private val VERTICAL_PAGER_PARAMETERS_18 =
+    listOf(
+        PAGER_PARAMETER_PREFIX,
+        MODIFIER_DESCRIPTOR,
+        LAYOUT_PARAMETER_PREFIX,
+        PAGER_PARAMETER_PREFIX,
+        "I",
+        UI_PARAMETER_PREFIX,
+        SNAPPING_PARAMETER_PREFIX,
+        "Z",
+        FUNCTION1_DESCRIPTOR,
+        "L",
+        SNAPPING_PARAMETER_PREFIX,
+        FOUNDATION_PARAMETER_PREFIX,
+        PAGER_PARAMETER_PREFIX,
+        FUNCTION4_DESCRIPTOR,
+        COMPOSER_DESCRIPTOR,
+        "I",
+        "I",
+        "I",
+    )
+
 private const val GESTURES_CLASS_PREFIX = "Landroidx/compose/foundation/gestures/"
 
-private object VerticalPager17Fingerprint : Fingerprint(
-    returnType = "V",
-    parameters = VERTICAL_PAGER_PARAMETERS_17,
-    filters = listOf(
+private val VERTICAL_PAGER_ORIENTATION_FILTER =
+    listOf(
         // Orientation.Vertical
         fieldAccess(
             opcode = Opcode.SGET_OBJECT,
             definingClass = GESTURES_CLASS_PREFIX,
-            name = "Vertical"
-        )
-    ),
+            name = "Vertical",
+        ),
+    )
+
+private object VerticalPager17Fingerprint : Fingerprint(
+    returnType = "V",
+    parameters = VERTICAL_PAGER_PARAMETERS_17,
+    filters = VERTICAL_PAGER_ORIENTATION_FILTER,
+    custom = { method, _ ->
+        method.parameterTypes[9].startsWith(NESTED_SCROLL_PARAMETER_PREFIX) ||
+            method.parameterTypes[9].startsWith(PAGER_PARAMETER_PREFIX)
+    },
+)
+
+private object VerticalPager18Fingerprint : Fingerprint(
+    returnType = "V",
+    parameters = VERTICAL_PAGER_PARAMETERS_18,
+    filters = VERTICAL_PAGER_ORIENTATION_FILTER,
     custom = { method, _ ->
         method.parameterTypes[9].startsWith(NESTED_SCROLL_PARAMETER_PREFIX) ||
             method.parameterTypes[9].startsWith(PAGER_PARAMETER_PREFIX)
@@ -164,7 +205,13 @@ val newXDisableVideoScrollingPatch =
             )
 
         execute {
-            val matches = VerticalPager17Fingerprint.scopedMatchAllOrNull().orEmpty()
+            // Match either the 17-parameter (X 12.45–12.51) or the 18-parameter (12.52+) Compose
+            // VerticalPager ABI; exactly one implementation is expected across both shapes.
+            val matches =
+                (
+                    VerticalPager17Fingerprint.scopedMatchAllOrNull().orEmpty() +
+                        VerticalPager18Fingerprint.scopedMatchAllOrNull().orEmpty()
+                ).distinctBy { it.originalMethod.toString() }
             if (matches.size != 1) {
                 throw PatchException(
                     "Expected one NewX VerticalPager implementation, found ${matches.size}: " +
