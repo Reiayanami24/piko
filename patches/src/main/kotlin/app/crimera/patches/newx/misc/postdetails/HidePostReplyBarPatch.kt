@@ -187,7 +187,6 @@ private fun resolvePostDetailSlotActivationCallIndex(
     val instructions =
         method.implementation?.instructions?.toList()
             ?: throw PatchException("Method has no implementation: ${method.definingClass}->${method.name}")
-    val expectedParams = listOf(FUNCTION1_DESCRIPTOR, FUNCTION2_DESCRIPTOR)
     val candidates = mutableListOf<Int>()
 
     for (igetIndex in instructions.indices) {
@@ -209,7 +208,17 @@ private fun resolvePostDetailSlotActivationCallIndex(
             val method = (call as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (method.definingClass != slotNavField.type) continue
             if (method.returnType != "V") continue
-            if (method.parameterTypes.map { it.toString() } != expectedParams) continue
+            // The SlotNavigation activation takes a Function1 navigation transform and a Function2
+            // completion callback. X 12.52+ (via a newer decompose) swaps their parameter order, so
+            // match the parameter set rather than a fixed order. Only the call index is needed here
+            // to skip the activation, so the order carries no further meaning.
+            val callParams = method.parameterTypes.map { it.toString() }
+            if (callParams.size != 2 ||
+                callParams.count { it == FUNCTION1_DESCRIPTOR } != 1 ||
+                callParams.count { it == FUNCTION2_DESCRIPTOR } != 1
+            ) {
+                continue
+            }
 
             val receiverReg =
                 when (call) {
