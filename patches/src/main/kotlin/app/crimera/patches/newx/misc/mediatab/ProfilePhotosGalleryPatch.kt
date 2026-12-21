@@ -1113,8 +1113,13 @@ private fun resolveNativePhotoViewerTarget(
                     .filter { method ->
                         if (method.name != "<init>") return@filter false
                         val parameters = method.parameterTypes.map(CharSequence::toString)
-                        // Semantic prefix + trailing default-mask int; auxiliary primitive
-                        // parameters (e.g. the Boolean added in 12.41) are adapted, not matched.
+                        // Semantic prefix + trailing default-mask int; the auxiliary parameters
+                        // between the three strings and the mask are adapted, not matched. These
+                        // were primitives (e.g. the Boolean added in 12.41), but from X 12.52 the
+                        // destination also gains an object auxiliary parameter (com.x.models.*), so
+                        // accept object/array references here as well. The emitter defaults every
+                        // auxiliary parameter (const 0 / null) and sets the mask, matching how the
+                        // app's own full-viewer call site builds this route.
                         parameters.size >= 7 &&
                             parameters[0] == JAVA_LIST &&
                             parameters[1] == INT_DESCRIPTOR &&
@@ -1123,7 +1128,9 @@ private fun resolveNativePhotoViewerTarget(
                             parameters[4] == STRING &&
                             parameters[5] == STRING &&
                             parameters.last() == INT_DESCRIPTOR &&
-                            parameters.subList(6, parameters.size - 1).all { it in INT_LIKE_PRIMITIVES }
+                            parameters.subList(6, parameters.size - 1).all {
+                                it in INT_LIKE_PRIMITIVES || it.startsWith("L") || it.startsWith("[")
+                            }
                     }
                     .forEach { constructor ->
                         add(routeClass to constructor)
