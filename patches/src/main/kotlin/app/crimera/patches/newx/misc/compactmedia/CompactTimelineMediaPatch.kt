@@ -96,7 +96,7 @@ val compactTimelineMediaPatch =
         newXSingleChoice(
             id = "newx.appearance.compact_media",
             category = Categories.APPEARANCE,
-            strings = settingStrings("piko_newx_compact_media"),
+            strings = settingStrings("piko_newx_compact_media_title", summary = "piko_newx_compact_media_summary"),
             order = 260,
             defaultValue = "1.0",
             options =

@@ -68,7 +68,7 @@ val restoreProfileLikesTabPatch =
         newXToggle(
             id = "newx.appearance.profile_likes_tab",
             category = Categories.NAVIGATION,
-            strings = settingStrings("piko_newx_profile_likes_tab"),
+            strings = settingStrings("piko_newx_profile_likes_tab_title", summary = "piko_newx_profile_likes_tab_summary"),
             order = 400,
             defaultValue = true,
         )

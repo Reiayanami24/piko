@@ -105,7 +105,7 @@ val displayLanguagePatch =
         newXSingleChoice(
             id = "newx.appearance.display_language",
             category = Categories.APPEARANCE,
-            strings = settingStrings("piko_newx_display_language"),
+            strings = settingStrings("piko_newx_display_language_title", summary = "piko_newx_display_language_summary"),
             order = 250,
             defaultValue = "system",
             options =
