@@ -33,7 +33,7 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Custom **NewX** patches for the X (Twitter) Android app, built on [piko](https://github.com/crimera/piko) / the Morphe patcher.
 
-          **Target app:** `com.twitter.android` **12.48.1-prod.01** (NewX clone). Compatible range: 12.45.1 – 12.48.1-prod.01.
+          **Target app:** `com.twitter.android` **12.53.0-prod.01** (NewX clone).
 
           ## What's included
 
@@ -49,12 +49,12 @@ jobs:
 
           ## How to use
 
-          1. Get the X APK **12.48.1-prod.01** (NewX clone variant).
+          1. Get the X APK **12.53.0-prod.01** (NewX clone variant).
           2. Patch it with a Morphe-based patcher, selecting **`newx-custom-patches.mpp`** from this release.
           3. Enable the **NewX patches** (grouped at the top) and the feature toggles you want.
           4. Install the patched APK, then pick your options in **Piko settings**. Most options apply **after restarting X**.
 
-          > These patches target the obfuscated internals of X **12.48.1-prod.01** specifically. A newer X version may shift the targets and require a rebuild.
+          > These patches target the obfuscated internals of X **12.53.0-prod.01** specifically. A newer X version may shift the targets and require a rebuild.
           NOTES
 
           TAG="newx-custom-v1"

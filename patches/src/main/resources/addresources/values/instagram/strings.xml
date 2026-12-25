@@ -331,8 +331,8 @@
     <string name="piko_copy_post_description">Copy post description</string>
     <string name="piko_copy_post_owner_username">Copy post owner username</string>
     <string name="piko_copy_post_owner_fullname">Copy post owner fullname</string>
-    <string name="piko_enable_more_options_on_post">Enable more option on post</string>
-    <string name="piko_enable_more_options_on_post_desc">Adds an overflow menu button to get more options on post/reels, like copy description, copy username etc</string>
+    <string name="piko_enable_more_options_on_post">Enable more options</string>
+    <string name="piko_enable_more_options_on_post_desc">Adds an overflow menu button to get more options on post/reels/stories, like copy description, copy username etc</string>
     <string name="piko_more_options">More options</string>
 
     <!-- Navigation Section -->
@@ -435,6 +435,7 @@
     <string name="piko_action_bar_button_profile_info_icon">Profile info icon</string>
     <string name="piko_action_bar_button_create_icon">Create icon</string>
     <string name="piko_action_bar_button_notifications_icon">Notifications icon</string>
+    <string name="piko_action_bar_button_saved_icon">Saved icon</string>
 
     <string name="piko_settings_search_hint">Search</string>
     <string name="piko_settings_search_clear">Clear search</string>
@@ -614,6 +615,8 @@
     <string name="piko_rec_flag_105130_desc" formatted="false">"Click the Close Friends icon, and you'll see a button to leave."</string>
     <string name="piko_rec_flag_119043_name" formatted="false">"Send Stories by pressing and holding the Stories airplane button"</string>
     <string name="piko_rec_flag_119728_name" formatted="false">"Stories viewer list redesign"</string>
+    <string name="piko_rec_flag_68327_1_name" formatted="false">"Show the close button in Stories"</string>
+    <string name="piko_rec_flag_68327_1_desc" formatted="false">"Disable to hide the X in the top right corner"</string>
     <string name="piko_rec_flag_58803_name" formatted="false">"Replace the Instagram logo with 'For You' in the feed."</string>
     <string name="piko_rec_flag_103957_name" formatted="false">"Watching Reels and videos in the feed at 2x playback speed"</string>
     <string name="piko_rec_flag_103957_desc" formatted="false">"Press and hold the corners to play in the feed."</string>
