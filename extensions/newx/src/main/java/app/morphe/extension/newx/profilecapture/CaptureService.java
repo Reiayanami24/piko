@@ -139,6 +139,8 @@ public final class CaptureService extends Service {
             if (recovered || context == null) return;
             recovered = true;
         }
+        // Started by the alarm or the user already.
+        if (busy()) return;
         if (!CapturePrefs.enabled(context)) return;
         for (CaptureJob job : CaptureJob.all(jobs(context))) {
             boolean waiting = job.state().equals(CaptureJob.PAUSED) && (job.resumeAt() > 0
@@ -147,7 +149,7 @@ public final class CaptureService extends Service {
             int attempts = job.data.optInt("recoveries");
             CaptureLog.i("START", "@" + job.screenName() + " was interrupted, " + attempts + " times before");
             job.set("recoveries", attempts + 1);
-            boolean start = attempts < 2 && !busy();
+            boolean start = attempts < 2;
             if (!start) {
                 job.set("state", CaptureJob.PAUSED);
                 job.set("reason", CaptureJob.INTERRUPTED);
@@ -215,7 +217,9 @@ public final class CaptureService extends Service {
             else if (zipUser != null) cancelZip();
             else stop();
         } else if (WAKE.equals(action)) {
+            // Android may have closed the app during the wait. The capture then goes on from its files.
             if (runner != null) runner.wake();
+            else if (job != null && job.state().equals(CaptureJob.PAUSED) && job.resumeAt() > 0) begin(job);
             else stopIfIdle();
         } else if (RESUME.equals(action) && runner != null) {
             runner.resume();

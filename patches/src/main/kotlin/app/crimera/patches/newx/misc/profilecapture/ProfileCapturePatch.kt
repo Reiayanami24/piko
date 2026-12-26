@@ -79,7 +79,7 @@ private val profileCaptureManifestPatch =
         finalize {
             resourceXml("AndroidManifest.xml").use { manifest ->
                 val application = manifest.elements("application").first()
-                val packageName = manifest.elements("manifest").first().getAttribute("package")
+                val packageName = manifest.root.attribute("package").orEmpty()
 
                 application.appendChild("service") {
                     setAttribute("android:name", "$CAPTURE_CLASS_PACKAGE.CaptureService")
@@ -103,7 +103,7 @@ private val profileCaptureManifestPatch =
                     // Before the providers of X, so their crashes are recorded too.
                     setAttribute("android:initOrder", "2000000000")
                 }
-                manifest.elements("manifest").first().appendChild("uses-permission") {
+                manifest.root.appendChild("uses-permission") {
                     setAttribute("android:name", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE")
                 }
             }
