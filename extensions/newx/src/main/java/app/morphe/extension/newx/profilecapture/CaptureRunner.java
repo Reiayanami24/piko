@@ -864,11 +864,21 @@ final class CaptureRunner implements Runnable {
         Map<String, JSONObject> last = new HashMap<>();
         job.read("media.jsonl", line -> last.put(line.optString("k"), line));
         for (Map.Entry<String, JSONObject> entry : last.entrySet()) {
-            if (entry.getValue().optString("s").equals("fail") || entry.getValue().optBoolean("reduced")) failed.add(entry.getKey());
+            if (entry.getValue().optString("s").equals("fail") || entry.getValue().optBoolean("reduced")
+                    || entry.getValue().has("gifError")) failed.add(entry.getKey());
         }
         for (String key : failed) lines.add(new JSONObject().put("k", key).put("s", "again"));
         job.append("media.jsonl", lines);
         job.set("phase", CaptureJob.MEDIA);
+    }
+
+    /** How many GIFs were only saved as a video, because they could not be converted. */
+    static int unconvertedGifs(CaptureJob job) throws IOException {
+        Map<String, JSONObject> last = new HashMap<>();
+        job.read("media.jsonl", line -> last.put(line.optString("k"), line));
+        int count = 0;
+        for (JSONObject line : last.values()) if (line.has("gifError")) count++;
+        return count;
     }
 
     /** Makes a finished capture look for posts that are not saved yet. */

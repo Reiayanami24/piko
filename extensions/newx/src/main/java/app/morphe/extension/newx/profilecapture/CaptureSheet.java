@@ -261,8 +261,15 @@ final class CaptureSheet {
                 }
                 again(activity, job);
             }));
-            if (job.count("files_failed") > 0) {
-                CaptureUi.buttons(list, CaptureUi.button(activity, "Retry failed files", other, () -> {
+            int gifs = 0;
+            try {
+                gifs = CaptureRunner.unconvertedGifs(job);
+            } catch (IOException ex) {
+                CaptureLog.e("JOB", "Cannot read the files", ex);
+            }
+            if (job.count("files_failed") > 0 || gifs > 0) {
+                String retry = job.count("files_failed") > 0 ? "Retry failed files" : "Convert " + gifs + (gifs == 1 ? " missing GIF" : " missing GIFs");
+                CaptureUi.buttons(list, CaptureUi.button(activity, retry, other, () -> {
                     try {
                         CaptureRunner.retryFailed(job);
                         again(activity, job);

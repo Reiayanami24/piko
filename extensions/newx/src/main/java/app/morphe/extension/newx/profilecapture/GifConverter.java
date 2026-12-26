@@ -7,13 +7,17 @@
 package app.morphe.extension.newx.profilecapture;
 
 import android.graphics.Bitmap;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 
 import java.io.BufferedOutputStream;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.List;
 
 /** X keeps GIFs as short videos. This turns one back into a GIF of the same size and speed. */
@@ -21,6 +25,9 @@ final class GifConverter {
     /** Longer or larger ones are normal videos that were labelled as GIF. */
     private static final int MAX_FRAMES = 1800;
     private static final int BATCH = 8;
+    /** Viewers slow down GIFs with shorter frames, so faster videos skip some. */
+    private static final int MIN_FRAME_MS = 20;
+    private static final long SINGLE_FRAME_US = 100_000;
 
     private GifConverter() {
     }
@@ -31,37 +38,17 @@ final class GifConverter {
             retriever.setDataSource(video.getAbsolutePath());
             int frames = number(retriever, MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
             int duration = number(retriever, MediaMetadataRetriever.METADATA_KEY_DURATION);
-            if (frames <= 0 || duration <= 0) throw new IOException("No frames in the video");
             if (frames > MAX_FRAMES) throw new IOException("Too long for a GIF: " + frames + " frames");
-            double frameMs = (double) duration / frames;
-            // Viewers slow down GIFs with less than 20 ms per frame, so such a video skips frames.
-            int step = frameMs >= 20 ? 1 : (int) Math.ceil(20 / frameMs);
-
-            try (OutputStream output = new BufferedOutputStream(new FileOutputStream(gif), 64 * 1024)) {
-                GifEncoder encoder = null;
-                int[] pixels = null;
-                int width = 0, height = 0;
-                for (int index = 0; index < frames; index += BATCH) {
-                    control.check();
-                    List<Bitmap> bitmaps = retriever.getFramesAtIndex(index, Math.min(BATCH, frames - index));
-                    for (int i = 0; i < bitmaps.size(); i++) {
-                        Bitmap bitmap = bitmaps.get(i);
-                        if ((index + i) % step == 0) {
-                            if (encoder == null) {
-                                width = bitmap.getWidth();
-                                height = bitmap.getHeight();
-                                pixels = new int[width * height];
-                                encoder = new GifEncoder(output, width, height);
-                            }
-                            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
-                            encoder.frame(pixels, frameMs * Math.min(step, frames - index - i));
-                        }
-                        bitmap.recycle();
-                    }
+            if (frames > 0 && duration > 0) {
+                try {
+                    byIndex(retriever, frames, duration, gif, control);
+                    return;
+                } catch (RuntimeException ex) {
+                    CaptureLog.e("GIF", "Frames cannot be read by number, trying by time", ex);
                 }
-                if (encoder == null) throw new IOException("No frame could be read");
-                encoder.finish();
             }
+            // Android does not list the frame count or the length of every video.
+            byTime(retriever, video, frames, duration, gif, control);
         } catch (RuntimeException ex) {
             throw new IOException("Cannot read the video", ex);
         } finally {
@@ -70,6 +57,118 @@ final class GifConverter {
             } catch (IOException | RuntimeException ignored) {
                 // Nothing to clean up.
             }
+        }
+    }
+
+    private static void byIndex(MediaMetadataRetriever retriever, int frames, int duration, File gif,
+                                MediaFetcher.Control control) throws IOException {
+        double frameMs = (double) duration / frames;
+        int step = frameMs >= MIN_FRAME_MS ? 1 : (int) Math.ceil(MIN_FRAME_MS / frameMs);
+        try (Target target = new Target(gif)) {
+            for (int index = 0; index < frames; index += BATCH) {
+                control.check();
+                List<Bitmap> bitmaps = retriever.getFramesAtIndex(index, Math.min(BATCH, frames - index));
+                for (int i = 0; i < bitmaps.size(); i++) {
+                    if ((index + i) % step == 0) target.frame(bitmaps.get(i), frameMs * Math.min(step, frames - index - i));
+                    else bitmaps.get(i).recycle();
+                }
+            }
+            target.finish();
+        }
+    }
+
+    private static void byTime(MediaMetadataRetriever retriever, File video, int listedFrames, int duration, File gif,
+                               MediaFetcher.Control control) throws IOException {
+        long[] times = times(video);
+        CaptureLog.i("GIF", "Reading by time: Android lists " + listedFrames + " frames and " + duration + " ms, the video has "
+                + times.length + " frames");
+        if (times.length == 0) throw new IOException("No frames in the video");
+        if (times.length > MAX_FRAMES) throw new IOException("Too long for a GIF: " + times.length + " frames");
+        try (Target target = new Target(gif)) {
+            long[][] plan = plan(times, duration * 1000L);
+            for (long[] frame : plan) {
+                control.check();
+                Bitmap bitmap = retriever.getFrameAtTime(frame[0], MediaMetadataRetriever.OPTION_CLOSEST);
+                if (bitmap == null) throw new IOException("No frame at " + frame[0] / 1000 + " ms of " + plan.length + " frames");
+                target.frame(bitmap, frame[1] / 1000.0);
+            }
+            target.finish();
+        }
+    }
+
+    /** When each frame is shown, in microseconds and in the order they are shown. */
+    private static long[] times(File video) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(video.getAbsolutePath());
+            for (int track = 0; track < extractor.getTrackCount(); track++) {
+                String mime = extractor.getTrackFormat(track).getString(MediaFormat.KEY_MIME);
+                if (mime == null || !mime.startsWith("video/")) continue;
+                extractor.selectTrack(track);
+                long[] times = new long[MAX_FRAMES + 1];
+                int count = 0;
+                for (long time; count < times.length && (time = extractor.getSampleTime()) >= 0; extractor.advance()) {
+                    times[count++] = time;
+                }
+                times = Arrays.copyOf(times, count);
+                Arrays.sort(times);
+                return times;
+            }
+            return new long[0];
+        } finally {
+            extractor.release();
+        }
+    }
+
+    /** The frames to use, each as its time and how long it is shown, in microseconds. */
+    static long[][] plan(long[] times, long durationUs) {
+        int count = times.length;
+        long last = times[count - 1];
+        long gap = count > 1 ? (last - times[0]) / (count - 1) : SINGLE_FRAME_US;
+        long end = durationUs > last ? durationUs : last + gap;
+        long[][] plan = new long[count][];
+        int used = 0;
+        for (int i = 0; i < count; ) {
+            int next = i + 1;
+            while (next < count && times[next] - times[i] < MIN_FRAME_MS * 1000) next++;
+            plan[used++] = new long[]{times[i], Math.max(MIN_FRAME_MS * 1000, (next < count ? times[next] : end) - times[i])};
+            i = next;
+        }
+        return Arrays.copyOf(plan, used);
+    }
+
+    /** The GIF file, which gets the size of its first frame. */
+    private static final class Target implements Closeable {
+        private final OutputStream output;
+        private GifEncoder encoder;
+        private int[] pixels;
+        private int width;
+        private int height;
+
+        Target(File gif) throws IOException {
+            output = new BufferedOutputStream(new FileOutputStream(gif), 64 * 1024);
+        }
+
+        void frame(Bitmap bitmap, double durationMs) throws IOException {
+            if (encoder == null) {
+                width = bitmap.getWidth();
+                height = bitmap.getHeight();
+                pixels = new int[width * height];
+                encoder = new GifEncoder(output, width, height);
+            }
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+            bitmap.recycle();
+            encoder.frame(pixels, durationMs);
+        }
+
+        void finish() throws IOException {
+            if (encoder == null) throw new IOException("No frame could be read");
+            encoder.finish();
+        }
+
+        @Override
+        public void close() throws IOException {
+            output.close();
         }
     }
 

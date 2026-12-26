@@ -259,10 +259,13 @@ final class CaptureJob {
     }
 
     String summary() {
-        long posts = count("own");
+        // X counts reposts as posts of the account too.
+        long posts = Math.max(count("own"), count("kept"));
+        long reposts = posts - count("own");
         long expected = data.optLong("expected");
         StringBuilder text = new StringBuilder("Saved ").append(posts).append(" posts");
         if (expected > posts) text.append(" of about ").append(expected);
+        if (reposts > 0) text.append(", ").append(reposts).append(" of them reposts");
         String end = data.optString("end");
         if (end.equals("limit")) text.append("; stopped at your limit");
         else if (end.equals("dates")) text.append("; from the dates you chose");
