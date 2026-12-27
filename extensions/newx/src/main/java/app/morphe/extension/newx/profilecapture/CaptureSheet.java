@@ -250,14 +250,15 @@ final class CaptureSheet {
         boolean done = job.state().equals(CaptureJob.DONE);
         if (done) {
             CaptureUi.buttons(list, CaptureUi.button(activity, "Open offline page", main, () -> open(activity, job)));
-            CaptureUi.buttons(list, CaptureUi.button(activity, "Get new posts", other, () -> {
-                CaptureRunner.update(job);
+            CaptureUi.buttons(list, CaptureUi.button(activity, job.data.optString("end").equals("limit") ? "Get more posts" : "Get new posts", other, () -> {
                 try {
+                    CaptureRunner.update(job);
+                    if (profile != null) job.set("expected", profile.posts);
                     // The limit counts what is saved already.
                     int limit = limit(activity);
                     job.options().put("limit", limit == 0 ? 0 : limit + job.count("kept"));
                 } catch (JSONException ex) {
-                    CaptureLog.e("JOB", "Limit", ex);
+                    CaptureLog.e("JOB", "Cannot look for posts", ex);
                 }
                 again(activity, job);
             }));
@@ -310,6 +311,7 @@ final class CaptureSheet {
         } catch (IOException ex) {
             CaptureLog.e("JOB", "Cannot save", ex);
         }
+        CaptureLog.i("BUTTON", "Continue @" + job.screenName() + ", phase " + job.phase());
         CaptureService.run(activity, job.userId());
     }
 

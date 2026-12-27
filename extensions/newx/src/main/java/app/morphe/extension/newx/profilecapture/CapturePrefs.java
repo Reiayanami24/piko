@@ -31,6 +31,9 @@ final class CapturePrefs {
     static final String ZIP_MODE = "zip_mode";
     static final String HIDE_FROM_GALLERY = "hide_from_gallery";
     static final String LOGGING = "logging";
+    /** Only set after progress was restored from a folder. Then that folder is used from there on. */
+    static final String PROGRESS_TREE = "progress_tree_uri";
+    static final String PROGRESS_TREE_LABEL = "progress_tree_label";
     static final String LOG_TREE = "log_tree_uri";
     static final String LOG_TREE_LABEL = "log_tree_label";
 

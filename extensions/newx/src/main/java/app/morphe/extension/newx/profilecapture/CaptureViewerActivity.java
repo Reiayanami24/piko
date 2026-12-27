@@ -16,7 +16,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.view.WindowInsets;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -30,9 +34,12 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,6 +52,19 @@ import app.morphe.extension.shared.Utils;
 public final class CaptureViewerActivity extends Activity {
     private static final String ORIGIN = "https://profile-capture.invalid/";
 
+    /** The page of the app is used for older archives too, so they get its fixes. */
+    private static final Map<String, String> OWN_FILES = new HashMap<>();
+
+    static {
+        OWN_FILES.put("index.html", ViewerAssets.INDEX);
+        OWN_FILES.put("viewer/style.css", ViewerAssets.STYLE);
+        OWN_FILES.put("viewer/app.js", ViewerAssets.SCRIPT);
+    }
+
+    /** Enough to see what is wrong, without one broken archive filling the log. */
+    private static final int MAX_PROBLEMS = 200;
+
+    private final Set<String> problems = new HashSet<>();
     private SafTree tree;
     private WebView web;
 
@@ -59,7 +79,7 @@ public final class CaptureViewerActivity extends Activity {
             tree = CaptureService.tree(this, job);
             if (tree.size("index.html") < 0) throw new IOException("The offline page is not in the folder");
         } catch (IOException ex) {
-            CaptureLog.e("VIEWER", "Cannot open", ex);
+            CaptureLog.e("VIEWER", "Cannot open" + (job == null ? "" : " @" + job.screenName()), ex);
             Utils.showToastLong("Cannot open the archive: " + ex.getMessage() + ". Choose its folder again");
             finish();
             return;
@@ -77,6 +97,15 @@ public final class CaptureViewerActivity extends Activity {
         settings.setSupportMultipleWindows(false);
         web.addJavascriptInterface(new Bridge(), "PikoCapture");
         web.setWebViewClient(new Client());
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage message) {
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    problem("Console: " + message.message() + " at " + message.sourceId() + ":" + message.lineNumber(), null);
+                }
+                return true;
+            }
+        });
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -96,7 +125,16 @@ public final class CaptureViewerActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
         }
+        CaptureLog.i("VIEWER", "Opening @" + job.screenName());
         web.loadUrl(ORIGIN + "index.html");
+    }
+
+    /** Writes a problem once per opened page. */
+    private void problem(String text, Throwable cause) {
+        synchronized (problems) {
+            if (problems.size() >= MAX_PROBLEMS || !problems.add(text)) return;
+        }
+        CaptureLog.e("VIEWER", text, cause);
     }
 
     private void back() {
@@ -154,12 +192,37 @@ public final class CaptureViewerActivity extends Activity {
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             String path = uri.toString().startsWith(ORIGIN) && uri.getPath() != null ? path(uri.getPath().substring(1)) : null;
-            if (path == null) return response(403, "Blocked", "text/plain", new HashMap<>(), new byte[0]);
+            if (path == null) {
+                // Android asks for this icon by itself.
+                if (!uri.toString().endsWith("/favicon.ico")) problem("Blocked: " + uri, null);
+                return response(403, "Blocked", "text/plain", new HashMap<>(), new byte[0]);
+            }
+            String own = OWN_FILES.get(path);
+            if (own != null) {
+                return response(200, "OK", mime(path), new HashMap<>(), own.getBytes(StandardCharsets.UTF_8));
+            }
             try {
                 return file(path, header(request.getRequestHeaders(), "Range"));
             } catch (IOException | RuntimeException ex) {
+                if (!path.equals("favicon.ico")) problem("Cannot read " + path, ex);
                 return response(404, "Not Found", "text/plain", new HashMap<>(), new byte[0]);
             }
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            problem("Cannot load " + request.getUrl() + ": " + error.getErrorCode() + " " + error.getDescription(), null);
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            // Without this, Android closes X along with the page.
+            problem(detail.didCrash() ? "The page crashed" : "Android closed the page to free memory", null);
+            Utils.showToastLong("The offline page was closed. See the log in Piko settings");
+            web = null;
+            view.destroy();
+            finish();
+            return true;
         }
     }
 
@@ -180,13 +243,12 @@ public final class CaptureViewerActivity extends Activity {
         headers.put("Cache-Control", "no-cache");
         long[] part = range(range, size);
         if (part == null) {
-            headers.put("Content-Length", String.valueOf(size));
-            return new WebResourceResponse(mime(path), "utf-8", 200, "OK", headers, tree.read(path));
+            return new WebResourceResponse(mime(path), "utf-8", 200, "OK", headers, new Section(tree.read(path), size));
         }
+        // The web view skips to the first byte by itself, so it has to get the file from its start.
+        // It also takes the size from the stream, so the length is not sent a second time.
         headers.put("Content-Range", "bytes " + part[0] + "-" + part[1] + "/" + size);
-        headers.put("Content-Length", String.valueOf(part[1] - part[0] + 1));
-        InputStream input = new Limited(tree.read(path, part[0]), part[1] - part[0] + 1);
-        return new WebResourceResponse(mime(path), null, 206, "Partial Content", headers, input);
+        return new WebResourceResponse(mime(path), null, 206, "Partial Content", headers, new Section(tree.read(path), part[1] + 1));
     }
 
     /** First and last byte of a range request, or null to send the whole file. */
@@ -204,10 +266,11 @@ public final class CaptureViewerActivity extends Activity {
         return first > last ? null : new long[]{first, last};
     }
 
-    private static final class Limited extends FilterInputStream {
+    /** The start of a file up to some length, which the web view asks for with {@link #available()}. */
+    static final class Section extends FilterInputStream {
         private long left;
 
-        Limited(InputStream input, long length) {
+        Section(InputStream input, long length) {
             super(input);
             left = length;
         }
@@ -229,8 +292,15 @@ public final class CaptureViewerActivity extends Activity {
         }
 
         @Override
-        public int available() throws IOException {
-            return (int) Math.min(left, super.available());
+        public long skip(long count) throws IOException {
+            long skipped = super.skip(Math.min(count, left));
+            if (skipped > 0) left -= skipped;
+            return skipped;
+        }
+
+        @Override
+        public int available() {
+            return (int) Math.min(left, Integer.MAX_VALUE);
         }
     }
 
@@ -263,6 +333,17 @@ public final class CaptureViewerActivity extends Activity {
     }
 
     private final class Bridge {
+        /** Problems the page itself notices, such as a video that does not play. */
+        @JavascriptInterface
+        public void log(String text) {
+            if (text != null) problem("Page: " + text.substring(0, Math.min(600, text.length())), null);
+        }
+
+        @JavascriptInterface
+        public void ready(int posts, int milliseconds) {
+            CaptureLog.i("VIEWER", "Page shown with " + posts + " posts after " + milliseconds + " ms");
+        }
+
         /** Copies one file of the archive to the Download folder. */
         @JavascriptInterface
         public void save(String value) {

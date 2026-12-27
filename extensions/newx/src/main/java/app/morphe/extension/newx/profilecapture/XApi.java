@@ -71,9 +71,8 @@ public final class XApi {
             if (!host.equals(url.host())) return;
             String path = url.encodedPath();
             if (!path.startsWith("/graphql/") || OWN_REQUEST.get() != null) return;
-            boolean first = client == null;
             client = source;
-            if (first) CaptureService.recover(CaptureLog.context());
+            CaptureService.recover(CaptureLog.context());
             String operation = path.substring(path.lastIndexOf('/') + 1);
             if (!operation.startsWith("UserProfile") && !operation.equals(POSTS_FALLBACK)) return;
             if (operation(operation) == null) return;

@@ -62,7 +62,10 @@ public final class CaptureService extends Service {
     private static volatile String zipUser;
     private static volatile boolean zipCancelled;
     private static volatile String zipText = "";
-    private static boolean recovered;
+    private static final int RECOVERIES = 3;
+    private static final long RECOVERY_RETRY_MS = 10_000;
+    private static volatile boolean recovered;
+    private static long nextRecovery;
 
     private PowerManager.WakeLock wakeLock;
     private long lastNotification;
@@ -130,54 +133,82 @@ public final class CaptureService extends Service {
     }
 
     /**
-     * Continues what was running when the app was closed. Called once the app talks to X. A capture
-     * that was interrupted twice without getting further waits for the user, so it can never keep
-     * the app from being used.
+     * Continues what was running when the app was closed. Called for the requests of the app until it
+     * is done, because Android does not let the app start this work while it is in the background.
      */
     static void recover(Context context) {
+        if (recovered || context == null) return;
         synchronized (CaptureService.class) {
-            if (recovered || context == null) return;
-            recovered = true;
+            long now = System.currentTimeMillis();
+            if (recovered || now < nextRecovery) return;
+            nextRecovery = now + RECOVERY_RETRY_MS;
         }
+        new Thread(() -> {
+            try {
+                if (recoverNow(context)) recovered = true;
+            } catch (Throwable ex) {
+                recovered = true;
+                CaptureLog.e("RESUME", "Cannot continue", ex);
+            }
+        }, "piko-capture-recovery").start();
+    }
+
+    /**
+     * A capture that was interrupted several times without getting further waits for the user, so it
+     * can never keep the app from being used.
+     *
+     * @return False to try again later.
+     */
+    static boolean recoverNow(Context context) throws IOException {
         // Started by the alarm or the user already.
-        if (busy()) return;
-        if (!CapturePrefs.enabled(context)) return;
+        if (busy() || !CapturePrefs.enabled(context)) return true;
         for (CaptureJob job : CaptureJob.all(jobs(context))) {
-            boolean waiting = job.state().equals(CaptureJob.PAUSED) && (job.resumeAt() > 0
-                    || job.reason().equals(CaptureJob.OFFLINE) || job.reason().equals(CaptureJob.NEEDS_APP));
-            if (!job.state().equals(CaptureJob.RUNNING) && !waiting) continue;
+            String name = "@" + job.screenName();
+            boolean running = job.state().equals(CaptureJob.RUNNING);
+            if (!running && !job.state().equals(CaptureJob.PAUSED)) continue;
+            boolean waiting = job.resumeAt() > 0 || job.reason().equals(CaptureJob.OFFLINE) || job.reason().equals(CaptureJob.NEEDS_APP);
+            if (!running && !waiting) {
+                CaptureLog.i("RESUME", name + " stays paused: " + job.status(CaptureService::clock));
+                continue;
+            }
             int attempts = job.data.optInt("recoveries");
-            CaptureLog.i("START", "@" + job.screenName() + " was interrupted, " + attempts + " times before");
-            job.set("recoveries", attempts + 1);
-            boolean start = attempts < 2;
-            if (!start) {
+            if (running && attempts >= RECOVERIES) {
+                CaptureLog.i("RESUME", name + " was interrupted " + attempts + " times without getting further, so it waits for you");
                 job.set("state", CaptureJob.PAUSED);
                 job.set("reason", CaptureJob.INTERRUPTED);
                 job.set("resumeAt", 0L);
-            }
-            try {
                 job.save();
-            } catch (IOException ex) {
-                CaptureLog.e("JOB", "Cannot save", ex);
                 continue;
             }
-            if (start) {
-                // Keeps the time a rate limit ends.
-                send(context, RECOVER, job.userId());
-                return;
+            // Waiting is not a failure, however often X is closed meanwhile.
+            if (running) {
+                job.set("recoveries", attempts + 1);
+                job.save();
             }
+            CaptureLog.i("RESUME", "X was closed while " + name + " was " + (running ? "downloading" : "waiting (" + job.reason() + ")")
+                    + ", continuing");
+            // Keeps the time a rate limit ends.
+            if (send(context, RECOVER, job.userId())) return true;
+            if (running) {
+                job.set("recoveries", attempts);
+                job.save();
+            }
+            return false;
         }
+        return true;
     }
 
     // endregion
 
-    private static void send(Context context, String action, String userId) {
+    private static boolean send(Context context, String action, String userId) {
         Intent intent = new Intent(context, CaptureService.class).setAction(action).putExtra(USER, userId);
         try {
             context.startForegroundService(intent);
+            return true;
         } catch (RuntimeException ex) {
             // Android does not let an app in the background start work.
-            CaptureLog.e("SERVICE", "Cannot start", ex);
+            CaptureLog.i("SERVICE", "Android does not allow starting now: " + ex);
+            return false;
         }
     }
 
@@ -295,6 +326,7 @@ public final class CaptureService extends Service {
         @Override
         public void changed(CaptureJob job, boolean important) {
             if (!important) job.set("recoveries", 0);
+            ProgressFolder.save(job, important);
             long now = System.currentTimeMillis();
             if (!important && now - lastNotification < 1_000) return;
             lastNotification = now;

@@ -27,6 +27,9 @@ import java.util.List;
  * file before the position in the timeline moves on, so an interruption repeats a page at most.
  */
 final class CaptureJob {
+    /** Since 2, the position of a timeline that stopped at the limit is where the next download goes on. */
+    static final int VERSION = 2;
+
     static final String RUNNING = "running";
     static final String PAUSED = "paused";
     static final String DONE = "done";
@@ -65,7 +68,8 @@ final class CaptureJob {
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create " + directory);
         JSONObject data = new JSONObject().put("userId", userId).put("sn", screenName).put("name", name)
                 .put("options", options).put("state", RUNNING).put("phase", COLLECT).put("feeds", new JSONObject())
-                .put("started", System.currentTimeMillis());
+                .put("started", System.currentTimeMillis())
+                .put("v", VERSION);
         CaptureJob job = new CaptureJob(directory, data);
         job.save();
         return job;
@@ -164,6 +168,7 @@ final class CaptureJob {
     }
 
     void deleteState() {
+        ProgressFolder.delete(this);
         File[] files = directory.listFiles();
         if (files != null) for (File file : files) file.delete();
         directory.delete();
@@ -226,7 +231,7 @@ final class CaptureJob {
             case DONE:
                 return summary();
             case CANCELLED:
-                return "Cancelled. " + posts + " posts are kept";
+                return "Cancelled. " + posts + " posts are kept, and Continue goes on from there";
             case PAUSED:
                 String when = resumeAt() > 0 ? ": resumes at " + clock.apply(resumeAt()) : "";
                 switch (reason()) {
@@ -263,13 +268,21 @@ final class CaptureJob {
         long posts = Math.max(count("own"), count("kept"));
         long reposts = posts - count("own");
         long expected = data.optLong("expected");
-        StringBuilder text = new StringBuilder("Saved ").append(posts).append(" posts");
-        if (expected > posts) text.append(" of about ").append(expected);
+        long missing = expected - posts;
+        StringBuilder text = new StringBuilder("Saved ").append(posts);
+        if (missing > 0) text.append(" of about ").append(expected);
+        text.append(" posts");
         if (reposts > 0) text.append(", ").append(reposts).append(" of them reposts");
         String end = data.optString("end");
-        if (end.equals("limit")) text.append("; stopped at your limit");
-        else if (end.equals("dates")) text.append("; from the dates you chose");
-        else if (expected > posts) text.append("; X stopped sending more");
+        if (end.equals("limit")) {
+            text.append(". Stopped at your limit");
+            if (missing > 0) text.append(", about ").append(missing).append(" more to get");
+        } else if (end.equals("dates")) {
+            text.append(". Only from the dates you chose");
+        } else if (missing > 0) {
+            text.append(". X did not give the other ").append(missing);
+        }
+        if (data.has("added")) text.append(". The last check found ").append(data.optLong("added")).append(" more");
         if (count("files_failed") > 0) text.append(". ").append(count("files_failed")).append(" files failed");
         return text.toString();
     }

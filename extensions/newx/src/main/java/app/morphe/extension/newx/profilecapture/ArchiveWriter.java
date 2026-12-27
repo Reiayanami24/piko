@@ -81,7 +81,7 @@ final class ArchiveWriter {
         profile.remove("a");
         profile.put("av", path(saved.get("avatar:" + job.userId())));
         profile.put("banner", path(saved.get("banner")));
-        JSONObject index = new JSONObject().put("profile", profile).put("files", files)
+        JSONObject index = new JSONObject().put("profile", profile).put("files", files).put("count", kinds[0] + kinds[1] + kinds[2])
                 .put("saved", job.data.optLong("finished", System.currentTimeMillis())).put("summary", job.summary());
 
         text("data/index.js", "window.PROFILE_CAPTURE = " + index + ";\n");

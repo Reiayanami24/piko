@@ -58,6 +58,10 @@ final class CaptureRunner implements Runnable {
     }
 
     private static final int EMPTY_PAGES_TO_END = 3;
+    /** A check for new posts has reached the saved ones after this many pages without a new post. */
+    private static final int KNOWN_PAGES_TO_STOP = 2;
+    /** More than X gives of any timeline. Only stops a timeline that never ends. */
+    private static final int KNOWN_PAGES_TO_END = 250;
     private static final int ERRORS_TO_PAUSE = 3;
     private static final int RATE_LIMITS_TO_STOP = 4;
     private static final int MEDIA_THREADS = 2;
@@ -138,6 +142,10 @@ final class CaptureRunner implements Runnable {
             CaptureLog.i("START", "@" + job.screenName() + ", about " + job.data.optLong("expected") + " posts, phase "
                     + job.phase() + ", options " + job.options());
             load();
+            if (job.count("kept") > 0) {
+                CaptureLog.i("RESUME", "Continues with " + job.count("kept") + " saved posts and " + job.count("files_done")
+                        + " of " + job.count("files") + " files");
+            }
             if (job.phase().equals(CaptureJob.COLLECT)) collect();
             if (job.phase().equals(CaptureJob.MEDIA)) media();
             finish();
@@ -303,7 +311,7 @@ final class CaptureRunner implements Runnable {
                 if (step(feed, null)) open = true;
             }
         }
-        if (!limitReached() && job.option("older", true) && !job.screenName().isEmpty()) searchOlder();
+        if (!limitReached() && job.option("older", true) && !job.screenName().isEmpty()) search();
 
         if (job.data.optString("end").isEmpty()) {
             job.set("end", limitReached() ? "limit" : job.options().optLong("from") > 0 || job.options().optLong("to") > 0
@@ -357,62 +365,133 @@ final class CaptureRunner implements Runnable {
                 job.save();
                 return true;
             }
+            if (feed.optBoolean("jumped") && !feed.optBoolean("walked")) {
+                walkAgain(feed, name);
+                return true;
+            }
             feed.put("done", true).put("failed", true);
             job.save();
             return false;
         }
 
         int before = knownPosts.size();
-        int[] range = keep(page);
+        long[] range = keep(page);
         int added = knownPosts.size() - before;
+        feed.put("pages", feed.optInt("pages") + 1);
+        if (range[2] > 0) feed.put("seen", feed.optLong("seen") == 0 ? range[2] : Math.min(feed.optLong("seen"), range[2]));
+        String line = query + " #" + feed.optInt("pages") + ": " + page.posts.size() + " received, " + added + " new, "
+                + job.count("kept") + " in total";
+        if (limitReached()) {
+            // The rest of this page was not saved, so the next download starts with this page again.
+            job.save();
+            CaptureLog.i("PAGE", line + ", at your limit");
+            host.changed(job, false);
+            return true;
+        }
+
+        boolean nothing = page.posts.isEmpty();
         boolean moved = page.cursor != null && !page.cursor.equals(cursor);
-        int empty = added > 0 ? 0 : feed.optInt("empty") + 1;
-        feed.put("empty", empty).put("pages", feed.optInt("pages") + 1);
+        boolean last = page.ended || !moved;
+        if (nothing && feed.optBoolean("jumped") && !feed.optBoolean("walked")) {
+            walkAgain(feed, name);
+            return true;
+        }
+        int empty = nothing ? feed.optInt("empty") + 1 : 0;
+        int known = nothing || added > 0 ? 0 : feed.optInt("known") + 1;
+        feed.put("empty", empty).put("known", known).put("jumped", false);
         if (page.cursor != null) feed.put("cursor", page.cursor);
         boolean older = range[0] > 0 && range[1] == range[0];
-        boolean done = page.ended || !moved || empty >= EMPTY_PAGES_TO_END || older;
-        if (done) feed.put("done", true);
+        boolean met = feed.optBoolean("stop") && known >= KNOWN_PAGES_TO_STOP;
+        boolean swept = search != null && feed.optLong("sweepEnd") > 0 && range[2] > 0 && range[2] <= feed.optLong("sweepEnd");
+        boolean end = last || empty >= EMPTY_PAGES_TO_END || older || met || swept || search == null && known >= KNOWN_PAGES_TO_END;
+        String reason = !end ? "" : ", end (" + (page.ended ? "X ended it" : !moved ? "no next page" : older ? "older than the dates"
+                : met || swept ? "reached saved posts" : "nothing in " + Math.max(empty, known) + " pages") + ")";
+        if (end && !continueEarlier(feed)) feed.put("done", true);
         // The posts are on disk before the position moves on.
         job.save();
-        CaptureLog.i("PAGE", query + " #" + feed.optInt("pages") + ": " + page.posts.size() + " received, " + added
-                + " new, " + job.count("kept") + " in total" + (done ? ", end (" + (page.ended ? "X ended it"
-                : !moved ? "no next page" : older ? "older than the dates" : "nothing new in " + empty + " pages") + ")" : ""));
+        CaptureLog.i("PAGE", line + reason + (end && !feed.optBoolean("done") ? ", continuing where an earlier download stopped" : ""));
         host.changed(job, false);
-        return !done;
+        return !feed.optBoolean("done");
+    }
+
+    /** Goes to a place in the timeline where an earlier download stopped. Returns false if there is none. */
+    private static boolean continueEarlier(JSONObject feed) throws JSONException {
+        JSONArray later = feed.optJSONArray("later");
+        if (later == null || later.length() == 0) return false;
+        JSONObject place = (JSONObject) later.remove(later.length() - 1);
+        feed.put("cursor", place.getString("c")).put("stop", place.optBoolean("s")).put("empty", 0).put("known", 0).put("jumped", true);
+        return true;
+    }
+
+    /** Reads a timeline from the start, past the saved posts, because X does not know the saved place any more. */
+    private void walkAgain(JSONObject feed, String name) throws IOException, JSONException {
+        CaptureLog.i("COLLECT", name + ": X does not continue at the saved place, reading it from the start");
+        feed.put("cursor", "").put("stop", false).put("later", new JSONArray()).put("empty", 0).put("known", 0)
+                .put("jumped", false).put("walked", true);
+        job.save();
     }
 
     /**
-     * Profile timelines end early for large accounts. The search still finds older posts, in windows
-     * that end at the oldest post known so far.
+     * Timelines leave posts out and end early for large accounts. The search first looks for posts
+     * older than the saved ones, in windows that end at the oldest post known so far. If posts are
+     * still missing, it goes through the time of the saved posts too.
      */
-    private void searchOlder() throws Cancelled, IOException, JSONException {
+    private void search() throws Cancelled, IOException, JSONException {
         JSONObject feed = feed(XApi.SEARCH);
+        long from = job.options().optLong("from"), to = job.options().optLong("to");
         while (!feed.optBoolean("finished") && !limitReached()) {
+            boolean sweep = feed.optLong("sweepEnd") > 0;
             String query = feed.optString("search", "");
             if (query.isEmpty()) {
-                long oldest = oldestOwn();
-                long to = job.options().optLong("to");
-                if (oldest == 0) oldest = to > 0 ? to : System.currentTimeMillis();
-                long from = job.options().optLong("from");
-                query = "from:" + job.screenName() + " until:" + day(oldest + 24 * 3600_000L)
-                        + (from > 0 ? " since:" + day(from) : "");
+                long start = sweep ? feed.optLong("sweepAt") : oldestOwn();
+                if (start == 0) start = to > 0 ? to : System.currentTimeMillis();
+                query = searchQuery(start + 24 * 3600_000L, from);
+                // A day with many posts fills a whole window. The next one starts at the day before.
+                if (sweep && query.equals(feed.optString("last"))) query = searchQuery(start, from);
                 if (query.equals(feed.optString("last"))) {
-                    feed.put("finished", true);
-                    break;
+                    if (!startSweep(feed, sweep)) break;
+                    continue;
                 }
                 feed.put("search", query).put("last", query).put("cursor", "").put("done", false).put("empty", 0)
-                        .put("before", knownPosts.size());
+                        .put("known", 0).put("seen", 0).put("before", knownPosts.size());
                 CaptureLog.i("SEARCH", query);
                 job.save();
             }
             boolean more = true;
             while (more && !limitReached()) more = step(XApi.SEARCH, query);
             if (limitReached()) break;
-            boolean found = knownPosts.size() > feed.optInt("before");
             feed.put("search", "");
-            if (!found || feed.optBoolean("failed")) feed.put("finished", true);
+            long seen = feed.optLong("seen");
+            boolean going = sweep ? seen > feed.optLong("sweepEnd") : knownPosts.size() > feed.optInt("before");
+            if (sweep) feed.put("sweepAt", seen);
+            if (feed.optBoolean("failed")) feed.put("finished", true);
+            else if (!going) startSweep(feed, sweep);
             job.save();
         }
+    }
+
+    private String searchQuery(long until, long from) {
+        return "from:" + job.screenName() + " until:" + day(until) + (from > 0 ? " since:" + day(from) : "");
+    }
+
+    /** Starts the search through the time of the saved posts. Returns false if the search is finished instead. */
+    private boolean startSweep(JSONObject feed, boolean swept) throws IOException, JSONException {
+        long missing = job.data.optLong("expected") - job.count("kept"), oldest = oldestOwn();
+        boolean start = !swept && missing > 0 && oldest > 0;
+        // A search page has fewer posts than a timeline page. The files should not wait for tomorrow.
+        if (start && host.pagesToday(false) + job.count("kept") / 12 + 10 > timing.pagesPerDay * 4 / 5) {
+            CaptureLog.i("SEARCH", missing + " posts may be missing, but looking for them takes too many pages for today");
+            start = false;
+        }
+        if (!start) {
+            feed.put("finished", true);
+            job.save();
+            return false;
+        }
+        CaptureLog.i("SEARCH", missing + " posts may be missing, looking through all dates");
+        feed.put("sweepEnd", oldest).put("sweepAt", 0).put("last", "").put("search", "");
+        job.save();
+        return true;
     }
 
     private long oldestOwn() throws IOException {
@@ -432,14 +511,14 @@ final class CaptureRunner implements Runnable {
         return format.format(new Date(time));
     }
 
-    /** Saves the wanted posts of a page. Returns how many own posts it had, and how many are too old. */
-    private int[] keep(XParser.Page page) throws IOException, JSONException {
+    /** Saves the wanted posts of a page. Returns how many own posts it had, how many are too old, and the oldest time. */
+    private long[] keep(XParser.Page page) throws IOException, JSONException {
         long from = job.options().optLong("from"), to = job.options().optLong("to");
         boolean posts = job.option("posts", true), replies = job.option("replies", true),
                 reposts = job.option("reposts", true), parents = job.option("parents", true);
         long limit = job.options().optLong("limit");
         List<JSONObject> lines = new ArrayList<>();
-        int own = 0, old = 0;
+        long own = 0, old = 0, oldest = 0;
         long kept = job.count("kept"), ownKept = job.count("own");
         for (JSONObject post : page.posts) {
             String id = post.getString("id"), kind = post.getString("kind");
@@ -449,6 +528,7 @@ final class CaptureRunner implements Runnable {
             }
             own++;
             long time = post.optLong("t");
+            if (time > 0 && (oldest == 0 || time < oldest)) oldest = time;
             if (from > 0 && time < from) {
                 old++;
                 continue;
@@ -476,7 +556,7 @@ final class CaptureRunner implements Runnable {
         job.count("kept", kept);
         job.count("own", ownKept);
         if (page.author != null) job.set("author", page.author);
-        return new int[]{own, old};
+        return new long[]{own, old, oldest};
     }
 
     /** Requests a page until X answers. Returns null if X rejects the query itself. */
@@ -844,6 +924,7 @@ final class CaptureRunner implements Runnable {
             try {
                 recount();
                 job.set("finished", System.currentTimeMillis());
+                if (job.data.has("base")) job.set("added", job.count("kept") - job.data.optLong("base"));
                 new ArchiveWriter(job, host.tree(job)).write(saved());
                 break;
             } catch (IOException ex) {
@@ -881,9 +962,36 @@ final class CaptureRunner implements Runnable {
         return count;
     }
 
-    /** Makes a finished capture look for posts that are not saved yet. */
-    static void update(CaptureJob job) {
-        job.set("feeds", new JSONObject());
+    /**
+     * Makes a finished capture look for posts that are not saved yet: the ones since the last time,
+     * and then the ones from where it stopped before.
+     */
+    static void update(CaptureJob job) throws JSONException {
+        boolean places = job.data.optInt("v") >= CaptureJob.VERSION;
+        JSONObject old = job.data.optJSONObject("feeds"), feeds = new JSONObject();
+        for (String name : new String[]{XApi.POSTS, XApi.REPLIES, XApi.REPOSTS, XApi.MEDIA}) {
+            JSONObject feed = old == null ? null : old.optJSONObject(name);
+            JSONObject next = new JSONObject();
+            if (feed != null && !feed.optString("query").isEmpty()) next.put("query", feed.optString("query"));
+            if (feed != null && places) {
+                JSONArray later = feed.optJSONArray("later");
+                if (later == null) later = new JSONArray();
+                String cursor = feed.optString("cursor");
+                if (!feed.optBoolean("done")) {
+                    // Without a position nothing was read yet, so there is nothing to stop at.
+                    if (cursor.isEmpty()) next.put("stop", feed.optBoolean("stop"));
+                    else later.put(new JSONObject().put("c", cursor).put("s", feed.optBoolean("stop")));
+                }
+                if (feed.optBoolean("done") || !cursor.isEmpty()) next.put("stop", true);
+                next.put("later", later);
+            }
+            feeds.put(name, next);
+        }
+        JSONObject search = old == null ? null : old.optJSONObject(XApi.SEARCH);
+        if (search != null && places && !search.optBoolean("failed")) feeds.put(XApi.SEARCH, search);
+        job.set("feeds", feeds);
+        job.set("v", CaptureJob.VERSION);
+        job.set("base", job.count("kept"));
         job.set("phase", CaptureJob.COLLECT);
         job.set("end", "");
     }

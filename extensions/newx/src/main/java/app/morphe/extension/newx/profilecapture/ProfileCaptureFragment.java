@@ -94,6 +94,8 @@ public final class ProfileCaptureFragment extends CustomScreenFragment implement
                 "Adds a download button to profiles, next to Share", CapturePrefs.ENABLED, true, this::enabledChanged));
         archives = new CaptureUi.Row(activity, "Saved archives", "", this::showArchives);
         content.addView(archives);
+        content.addView(new CaptureUi.Row(activity, "Restore progress", "It is kept in " + ProgressFolder.FOLDER
+                + ". Only needed after X was installed again or its data was cleared", this::restore));
 
         options = CaptureUi.column(activity);
         content.addView(options);
@@ -214,6 +216,31 @@ public final class ProfileCaptureFragment extends CustomScreenFragment implement
         dialog.setScrollableBodyView(list);
         dialog.addButton(CaptureUi.button(activity, "Close", ButtonView.ButtonStyle.TEXT, dialog::dismiss));
         dialog.show();
+    }
+
+    private void restore() {
+        CaptureUi.confirm(getActivity(), "Restore progress", "On the next screen, open Documents and pick the folder Piko Profile Capture.",
+                "Continue", false, () -> {
+                    Context context = getActivity().getApplicationContext();
+                    if (CaptureService.busy()) {
+                        Utils.showToastLong("Wait until the running download is done");
+                        return;
+                    }
+                    CaptureUi.pickFolder(getActivity(), CapturePrefs.PROGRESS_TREE, CapturePrefs.PROGRESS_TREE_LABEL, () ->
+                            Utils.runOnBackgroundThread(() -> {
+                                int restored = 0;
+                                try {
+                                    restored = ProgressFolder.restore(context, Uri.parse(CapturePrefs.string(context, CapturePrefs.PROGRESS_TREE, "")));
+                                } catch (IOException | RuntimeException ex) {
+                                    CaptureLog.e("RESTORE", "Failed", ex);
+                                }
+                                // Without progress in it, this is not the folder to use from now on.
+                                if (restored <= 0) CapturePrefs.put(context, CapturePrefs.PROGRESS_TREE, "");
+                                Utils.showToastLong(restored > 0 ? "Restored " + restored + (restored == 1 ? " profile" : " profiles")
+                                        + ". See Saved archives" : restored < 0 ? "Pick the folder Piko Profile Capture itself, not a folder in it"
+                                        : "Nothing newer to restore in that folder");
+                            }));
+                });
     }
 
     private String logFolder() {

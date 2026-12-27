@@ -33,6 +33,34 @@ final class GifConverter {
     }
 
     static void convert(File video, File gif, MediaFetcher.Control control) throws IOException {
+        try {
+            read(video, gif, control);
+            return;
+        } catch (MediaFetcher.StoppedException ex) {
+            throw ex;
+        } catch (IOException ex) {
+            if (MediaFetcher.outOfSpace(ex)) throw ex;
+            CaptureLog.i("GIF", "Android cannot read the video (" + ex.getMessage() + "), writing it anew");
+        }
+        File plain = new File(gif.getPath() + ".plain.mp4");
+        String layout = "";
+        try {
+            Mp4Rewriter mp4 = new Mp4Rewriter(video);
+            layout = mp4.toString();
+            CaptureLog.i("GIF", "Layout: " + layout);
+            mp4.write(plain);
+            read(plain, gif, control);
+        } catch (MediaFetcher.StoppedException ex) {
+            throw ex;
+        } catch (IOException ex) {
+            if (MediaFetcher.outOfSpace(ex)) throw ex;
+            throw new IOException(ex.getMessage() + (layout.isEmpty() ? "" : " (" + layout + ")"), ex);
+        } finally {
+            plain.delete();
+        }
+    }
+
+    private static void read(File video, File gif, MediaFetcher.Control control) throws IOException {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(video.getAbsolutePath());
@@ -50,7 +78,7 @@ final class GifConverter {
             // Android does not list the frame count or the length of every video.
             byTime(retriever, video, frames, duration, gif, control);
         } catch (RuntimeException ex) {
-            throw new IOException("Cannot read the video", ex);
+            throw new IOException("Cannot read the video: " + ex, ex);
         } finally {
             try {
                 retriever.release();
