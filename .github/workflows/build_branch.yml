@@ -1,5 +1,6 @@
 name: Build branch
 on:
+  workflow_dispatch:
   push:
     branches:
       - 'claude/**'
@@ -36,6 +37,8 @@ jobs:
           Adds a download button to profiles that saves the whole profile (posts, replies, reposts, images, videos and GIFs) as an offline page.
 
           Settings: **Piko settings → Posts and media → Profile capture**.
+
+          Downloads continue after X was closed. Their progress is kept in `Documents/Piko Profile Capture`.
 
           The release without this feature is `newx-custom-v1`.
           NOTES
