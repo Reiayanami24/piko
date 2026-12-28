@@ -7,6 +7,10 @@ public final class Response implements Closeable {
         throw new UnsupportedOperationException("Stub");
     }
 
+    public Request request() {
+        throw new UnsupportedOperationException("Stub");
+    }
+
     public String header(String name) {
         throw new UnsupportedOperationException("Stub");
     }

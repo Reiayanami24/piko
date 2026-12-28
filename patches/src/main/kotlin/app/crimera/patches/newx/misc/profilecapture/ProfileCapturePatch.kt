@@ -35,6 +35,7 @@ import app.morphe.patcher.util.smali.ExternalLabel
 import app.morphe.util.cloneMutable
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
@@ -60,8 +61,18 @@ private val REQUIRED_QUERIES =
         "SearchTimelineQuery",
     )
 
-/** Used if X rejects one of the queries above. */
-private val FALLBACK_QUERIES = listOf("UserWithProfileTweetsQueryV2", "UserProfileRepliesTimelineQuery")
+/**
+ * Used if X rejects one of the queries above, and to look for posts the lists above leave out.
+ * The capture works without them.
+ */
+private val OPTIONAL_QUERIES =
+    listOf(
+        "UserWithProfileTweetsQueryV2",
+        "UserProfileRepliesTimelineQuery",
+        "UserProfilePhotosTimelineQuery",
+        "UserProfileVideosTimelineQuery",
+        "GetPostsByIds",
+    )
 
 private val QUERY_ID = Regex("[A-Za-z0-9_-]{22}")
 
@@ -70,6 +81,14 @@ private object NewCallFingerprint : Fingerprint(
     name = "newCall",
     parameters = listOf("Lokhttp3/Request;"),
     returnType = "Lokhttp3/Call;",
+)
+
+/** Every answer of the app passes here, whichever way it was asked for. */
+private object ResponseFingerprint : Fingerprint(
+    definingClass = "Lokhttp3/internal/connection/RealCall;",
+    name = "getResponseWithInterceptorChain\$okhttp",
+    parameters = emptyList(),
+    returnType = "Lokhttp3/Response;",
 )
 
 private val profileCaptureManifestPatch =
@@ -138,7 +157,7 @@ val profileCapturePatch =
         }
     }
 
-/** Hands the requests of the app to the extension, and tells it the IDs of the queries it needs. */
+/** Hands the requests and answers of the app to the extension, and tells it the IDs of the queries it needs. */
 private fun hookNetwork() {
     requireExactlyOne("NewX OkHttpClient.newCall", NewCallFingerprint.matchAllOrNull().orEmpty()) { it.method.toString() }
         .method.addInstructions(
@@ -146,9 +165,23 @@ private fun hookNetwork() {
             "invoke-static { p0, p1 }, $API_DESCRIPTOR->onNewCall(Lokhttp3/OkHttpClient;Lokhttp3/Request;)V",
         )
 
+    // The capture stops when X limits the app itself. It only knows about its own limits without this.
+    ResponseFingerprint.matchAllOrNull().orEmpty().singleOrNull()?.method?.apply {
+        instructions
+            .mapIndexedNotNull { index, instruction -> index.takeIf { instruction.opcode == Opcode.RETURN_OBJECT } }
+            .asReversed()
+            .forEach { index ->
+                val register = getInstruction<OneRegisterInstruction>(index).registerA
+                addInstructions(
+                    index,
+                    "invoke-static/range { v$register .. v$register }, $API_DESCRIPTOR->onResponse(Lokhttp3/Response;)V",
+                )
+            }
+    }
+
     val table =
         REQUIRED_QUERIES.map { it to (queryId(it) ?: throw PatchException("NewX query $it was not found")) } +
-            FALLBACK_QUERIES.mapNotNull { name -> queryId(name)?.let { name to it } }
+            OPTIONAL_QUERIES.mapNotNull { name -> queryId(name)?.let { name to it } }
     mutableClassDefBy(API_DESCRIPTOR).replaceBody(
         "operationTable", "", STRING_DESCRIPTOR,
         """

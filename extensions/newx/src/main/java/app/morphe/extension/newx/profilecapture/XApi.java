@@ -8,12 +8,14 @@ package app.morphe.extension.newx.profilecapture;
 
 import android.content.Context;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import okhttp3.HttpUrl;
@@ -39,6 +41,9 @@ public final class XApi {
     static final String REPOSTS = "UserProfileRepostsTimelineQuery";
     static final String MEDIA = "UserProfileMediaTimelineQuery";
     static final String SEARCH = "SearchTimelineQuery";
+    static final String PHOTOS = "UserProfilePhotosTimelineQuery";
+    static final String VIDEOS = "UserProfileVideosTimelineQuery";
+    static final String POSTS_BY_ID = "GetPostsByIds";
 
     /** Changed by tests only. */
     static String host = "api.x.com";
@@ -48,19 +53,33 @@ public final class XApi {
     private static volatile Request template;
     private static volatile boolean logged;
 
+    /** Used if X limits the app without saying for how long. */
+    private static final long LIMIT_MS = 15 * 60_000;
+    private static final long TROUBLE_MS = 5 * 60_000;
+    /** This many failed requests of the app within a minute mean that X has a problem. */
+    private static final int FAILURES = 3;
+    private static final long[] FAILED_AT = new long[FAILURES];
+    private static volatile long blockedUntil;
+
     private XApi() {
     }
 
     static final class Result {
         final int code;
         final String body;
-        /** When X accepts requests again, or 0. */
+        /** When X accepts requests again, or 0. X also says this while requests are left. */
         final long resetAt;
+        /** How many requests of this kind are left until then, or -1 if X does not say. */
+        final long remaining;
+        /** How long X took to answer. */
+        final long ms;
 
-        Result(int code, String body, long resetAt) {
+        Result(int code, String body, long resetAt, long remaining, long ms) {
             this.code = code;
             this.body = body;
             this.resetAt = resetAt;
+            this.remaining = remaining;
+            this.ms = ms;
         }
     }
 
@@ -85,6 +104,54 @@ public final class XApi {
         } catch (Throwable ex) {
             CaptureLog.e("API", "Request hook failed", ex);
         }
+    }
+
+    /** Injection point. Called with every answer the app gets, so it returns as early as possible. */
+    public static void onResponse(Response response) {
+        try {
+            int code = response.code();
+            if (code < 429 || OWN_REQUEST.get() != null) return;
+            HttpUrl url = response.request().url();
+            if (!host.equals(url.host())) return;
+            String path = url.encodedPath(), operation = path.substring(path.lastIndexOf('/') + 1);
+            // Only what shows posts. Other parts of the app have limits that say nothing about these.
+            if (!path.startsWith("/graphql/") || !operation.contains("Timeline") && !operation.equals(POSTS_FALLBACK)
+                    && !operation.startsWith("GetPost")) return;
+            long now = System.currentTimeMillis();
+            if (code == 429) {
+                long reset = resetAt(response);
+                block(reset > now ? reset : now + LIMIT_MS, "X limits its own app, " + operation);
+            } else if (code >= 500 && failedOften(now)) {
+                block(now + TROUBLE_MS, "X does not answer its own app, " + operation + " HTTP " + code);
+            }
+        } catch (Throwable ex) {
+            // The app must get its answer in any case.
+        }
+    }
+
+    private static boolean failedOften(long now) {
+        synchronized (FAILED_AT) {
+            System.arraycopy(FAILED_AT, 1, FAILED_AT, 0, FAILURES - 1);
+            FAILED_AT[FAILURES - 1] = now;
+            return now - FAILED_AT[0] < 60_000;
+        }
+    }
+
+    private static void block(long until, String reason) {
+        long before = blockedUntil;
+        if (until <= before) return;
+        blockedUntil = until;
+        if (before < System.currentTimeMillis()) CaptureLog.i("LIMIT", reason);
+    }
+
+    /** Until when the app itself gets no posts from X, or a time that has passed. */
+    static long blockedUntil() {
+        return blockedUntil;
+    }
+
+    static void unblockForTest() {
+        blockedUntil = 0;
+        java.util.Arrays.fill(FAILED_AT, 0);
     }
 
     static boolean ready() {
@@ -150,34 +217,55 @@ public final class XApi {
     }
 
     static Result page(String name, String userId, String cursor, String search) throws IOException, JSONException {
+        return send(name, variables -> {
+            variables.put("cursor", cursor == null ? JSONObject.NULL : cursor);
+            if (search != null) {
+                variables.remove("rest_id");
+                variables.put("query", search);
+                variables.put("timeline_type", "Latest");
+                variables.put("query_source", "typed_query");
+            } else {
+                variables.put("rest_id", userId);
+            }
+            if (!name.equals(POSTS) && !name.equals(POSTS_FALLBACK)) {
+                // Only the queries of the posts tab have these.
+                variables.remove("dsp_client_context");
+                variables.remove("sort_by_most_liked");
+            }
+            return variables;
+        });
+    }
+
+    /** Asks for posts by their numbers. */
+    static Result posts(List<String> ids) throws IOException, JSONException {
+        return send(POSTS_BY_ID, variables -> {
+            JSONObject own = new JSONObject().put("rest_ids", new JSONArray(ids));
+            for (String name : new String[]{"include_profile_info", "include_can_pay", "include_work_experience", "include_cta",
+                    "include_boost_progress", "cta_display_location", "include_tombstone_pivot"}) {
+                if (variables.has(name)) own.put(name, variables.get(name));
+            }
+            return own;
+        });
+    }
+
+    private interface Change {
+        JSONObject of(JSONObject variables) throws JSONException;
+    }
+
+    private static Result send(String name, Change change) throws IOException, JSONException {
         Request source = template;
         OkHttpClient sender = client;
         String id = operation(name);
         if (source == null || sender == null) throw new IOException("X has not loaded a profile yet");
-        if (id == null) return new Result(404, "Unknown query " + name, 0);
+        if (id == null) return new Result(404, "Unknown query " + name, 0, -1, 0);
 
         HttpUrl url = source.url();
         boolean post = "POST".equals(source.method());
         JSONObject body = post ? new JSONObject(bodyText(source.body())) : null;
         Object rawVariables = post ? body.opt("variables") : url.queryParameter("variables");
-        JSONObject variables = rawVariables instanceof JSONObject
+        JSONObject variables = change.of(rawVariables instanceof JSONObject
                 ? new JSONObject(rawVariables.toString())
-                : new JSONObject(rawVariables == null ? "{}" : rawVariables.toString());
-
-        variables.put("cursor", cursor == null ? JSONObject.NULL : cursor);
-        if (search != null) {
-            variables.remove("rest_id");
-            variables.put("query", search);
-            variables.put("timeline_type", "Latest");
-            variables.put("query_source", "typed_query");
-        } else {
-            variables.put("rest_id", userId);
-        }
-        if (!name.equals(POSTS) && !name.equals(POSTS_FALLBACK)) {
-            // Only the queries of the posts tab have these.
-            variables.remove("dsp_client_context");
-            variables.remove("sort_by_most_liked");
-        }
+                : new JSONObject(rawVariables == null ? "{}" : rawVariables.toString()));
 
         HttpUrl.Builder target = url.newBuilder().encodedPath("/graphql/" + id + "/" + name);
         Request.Builder request = source.newBuilder().removeHeader("x-network-request-metrics-call-id");
@@ -188,12 +276,23 @@ public final class XApi {
             request.url(target.setQueryParameter("variables", variables.toString()).build());
         }
 
+        long started = System.nanoTime();
         OWN_REQUEST.set(Boolean.TRUE);
         try (Response response = sender.newCall(request.build()).execute()) {
             ResponseBody content = response.body();
-            return new Result(response.code(), content == null ? "" : content.string(), resetAt(response));
+            String text = content == null ? "" : content.string();
+            return new Result(response.code(), text, resetAt(response), remaining(response), (System.nanoTime() - started) / 1_000_000);
         } finally {
             OWN_REQUEST.remove();
+        }
+    }
+
+    private static long remaining(Response response) {
+        try {
+            String remaining = response.header("x-rate-limit-remaining");
+            return remaining == null ? -1 : Long.parseLong(remaining.trim());
+        } catch (NumberFormatException ex) {
+            return -1;
         }
     }
 
