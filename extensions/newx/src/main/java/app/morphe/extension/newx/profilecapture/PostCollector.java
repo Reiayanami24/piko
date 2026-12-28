@@ -75,7 +75,7 @@ final class PostCollector {
     /** Posts asked for by their number in one request. */
     private static final int NUMBERS_PER_REQUEST = 40;
     /** Saved posts in one stretch of the comparison. X gives 20 posts a page, so one request is enough. */
-    private static final int STRETCH = 14;
+    private static final int STRETCH = 16;
     private static final int FULL_PAGE = 17;
     /** Days that are compared again every time, as X's search needs time to list new posts. */
     private static final int RECENT_DAYS = 21;

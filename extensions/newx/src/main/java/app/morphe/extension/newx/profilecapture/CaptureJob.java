@@ -353,8 +353,11 @@ final class CaptureJob {
             text.append(". Only from the dates you chose");
         } else if (missing > 0) {
             long hidden = Math.min(count("hidden"), missing), rest = missing - hidden;
-            if (hidden > 0) text.append(". X counts ").append(hidden).append(" more but does not show them");
-            if (rest > 0) text.append(checked ? ". The other " + rest + " are not in any list or search of X" : ". X did not give the other " + rest);
+            if (hidden > 0) text.append(". ").append(hidden).append(hidden == 1 ? " is" : " are").append(" hidden by X");
+            if (rest > 0) {
+                text.append(". ").append(rest).append(checked ? " more " + (rest == 1 ? "is" : "are") + " in X's count, but in none of its lists or searches"
+                        : (rest == 1 ? " was" : " were") + " not given by X so far");
+            }
         }
         long fresh = count("new"), missed = count("missed");
         if (data.has("base")) {
@@ -363,8 +366,8 @@ final class CaptureJob {
         } else if (missed > 0) {
             text.append(". ").append(missed).append(" of them were missing in X's lists");
         }
-        if (data.optBoolean("unfinished")) text.append(". X did not answer for a part, Get new posts goes on there");
-        if (check != null && !checked && !end.equals("limit")) {
+        if (data.optBoolean("unfinished")) text.append(". X did not answer for some of it. Get new and missed posts goes on there");
+        if (check != null && !checked && !end.equals("limit") && !data.optBoolean("gone")) {
             text.append(check.optBoolean("stopped") ? ". The check for missed posts was stopped" : ". The check for missed posts goes on later");
         }
         if (count("files_failed") > 0) text.append(". ").append(count("files_failed")).append(" files failed");

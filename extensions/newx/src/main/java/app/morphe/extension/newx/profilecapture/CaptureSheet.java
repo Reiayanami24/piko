@@ -61,7 +61,7 @@ final class CaptureSheet {
     private static void options(Activity activity, Profile profile) {
         DialogView dialog = new DialogView(activity).setTitle("Download @" + profile.screenName)
                 .setSubtitle(profile.posts > 0 ? "About " + String.format("%,d", profile.posts) + " posts on this profile"
-                        + (profile.posts > 3000 ? ". X may not give all of them, and it can take hours" : "") : "Save this profile for offline use");
+                        + (profile.posts > 3000 ? ". X may not give all of them, and it can take " + (profile.posts > 8000 ? "days" : "hours") : "") : "Save this profile for offline use");
         LinearLayout body = CaptureUi.column(activity);
         body.addView(CaptureUi.toggle(activity, "Posts", null, CapturePrefs.POSTS, true, null));
         body.addView(CaptureUi.toggle(activity, "Replies", null, CapturePrefs.REPLIES, true, null));
