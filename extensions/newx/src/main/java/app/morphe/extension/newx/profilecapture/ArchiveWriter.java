@@ -17,6 +17,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -24,6 +25,9 @@ import java.util.TreeMap;
 
 /** Writes the offline page, its data and the report. The media is already in the folder. */
 final class ArchiveWriter {
+    /** Since 2, reposts of deleted posts are marked, and posts X does not show are listed. */
+    private static final int FORMAT = 2;
+
     private final CaptureJob job;
     private final ArchiveTree tree;
 
@@ -33,6 +37,11 @@ final class ArchiveWriter {
     }
 
     void write(Map<String, JSONObject> saved) throws IOException, JSONException {
+        // The last line about a post counts.
+        Map<String, JSONObject> hidden = new LinkedHashMap<>();
+        job.read("hidden.jsonl", post -> {
+            if (!post.optBoolean("unwanted")) hidden.put(post.optString("id"), post);
+        });
         Map<String, JSONObject> contexts = new HashMap<>();
         job.read("posts.jsonl", post -> {
             if (post.optString("kind").equals(XParser.KIND_CONTEXT)) contexts.put(post.optString("id"), prepare(post, saved));
@@ -45,9 +54,13 @@ final class ArchiveWriter {
             if (kind.equals(XParser.KIND_CONTEXT)) return;
             kinds[kind.equals(XParser.KIND_REPOST) ? 2 : kind.equals(XParser.KIND_REPLY) ? 1 : 0]++;
             prepare(post, saved);
+            hidden.remove(post.optString("id"));
             JSONObject reply = post.optJSONObject("re");
-            JSONObject parent = reply == null ? null : contexts.get(reply.optString("id"));
-            if (parent != null) post.put("parent", parent);
+            if (reply != null) {
+                JSONObject parent = contexts.get(reply.optString("id")), reason = hidden.get(reply.optString("id"));
+                if (parent != null) post.put("parent", parent);
+                else if (reason != null && !reason.optString("why").isEmpty()) reply.put("gone", reason.optString("why"));
+            }
             int key = Integer.parseInt(year.format(new Date(post.optLong("t"))));
             List<JSONObject> posts = years.get(key);
             if (posts == null) years.put(key, posts = new ArrayList<>());
@@ -81,14 +94,23 @@ final class ArchiveWriter {
         profile.remove("a");
         profile.put("av", path(saved.get("avatar:" + job.userId())));
         profile.put("banner", path(saved.get("banner")));
-        JSONObject index = new JSONObject().put("profile", profile).put("files", files).put("count", kinds[0] + kinds[1] + kinds[2])
+        JSONArray missing = new JSONArray();
+        for (JSONObject post : hidden.values()) {
+            if (post.optBoolean("own")) missing.put(new JSONObject().put("id", post.optString("id")).put("why", post.optString("why")));
+        }
+        JSONObject check = job.data.optJSONObject("check"), compared = null;
+        if (check != null && check.has("when")) {
+            compared = new JSONObject().put("when", check.optLong("when")).put("finished", check.optBoolean("finished"))
+                    .put("known", check.optLong("known")).put("seen", check.optLong("seen"));
+        }
+        JSONObject index = new JSONObject().put("v", FORMAT).put("hidden", missing).put("check", compared).put("profile", profile).put("files", files).put("count", kinds[0] + kinds[1] + kinds[2])
                 .put("saved", job.data.optLong("finished", System.currentTimeMillis())).put("summary", job.summary());
 
         text("data/index.js", "window.PROFILE_CAPTURE = " + index + ";\n");
         text("viewer/style.css", ViewerAssets.STYLE);
         text("viewer/app.js", ViewerAssets.SCRIPT);
         text("index.html", ViewerAssets.INDEX);
-        report(saved, kinds, contexts.size());
+        report(saved, kinds, contexts.size(), missing);
         if (job.option("hide", true)) text(".nomedia", "");
         else tree.delete(".nomedia");
     }
@@ -138,7 +160,7 @@ final class ArchiveWriter {
         }
     }
 
-    private void report(Map<String, JSONObject> saved, long[] kinds, int contexts) throws IOException {
+    private void report(Map<String, JSONObject> saved, long[] kinds, int contexts, JSONArray missing) throws IOException {
         StringBuilder text = new StringBuilder();
         text.append("Profile capture of @").append(job.screenName()).append('\n')
                 .append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date())).append("\n\n")
@@ -149,13 +171,11 @@ final class ArchiveWriter {
                 .append("Replied-to posts: ").append(contexts).append('\n')
                 .append("Files:            ").append(job.count("files_done")).append(" of ").append(job.count("files")).append('\n')
                 .append("Size:             ").append(job.count("bytes") / 1024 / 1024).append(" MB\n");
-        JSONObject feeds = job.data.optJSONObject("feeds");
-        if (feeds != null) {
-            for (java.util.Iterator<String> keys = feeds.keys(); keys.hasNext(); ) {
-                String key = keys.next();
-                JSONObject feed = feeds.optJSONObject(key);
-                if (feed != null && feed.optBoolean("failed")) text.append("\nX did not answer for: ").append(key).append('\n');
-            }
+        if (missing.length() > 0) text.append("\nPosts X counts but does not show:\n");
+        for (int i = 0; i < missing.length(); i++) {
+            JSONObject post = missing.optJSONObject(i);
+            text.append("https://x.com/i/status/").append(post.optString("id")).append("  ")
+                    .append(post.optString("why").isEmpty() ? "X gives no reason" : post.optString("why")).append('\n');
         }
         StringBuilder failed = new StringBuilder(), reduced = new StringBuilder(), gifs = new StringBuilder();
         for (JSONObject state : new java.util.ArrayList<>(saved.values())) {

@@ -22,7 +22,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.TimeZone;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -45,25 +44,37 @@ final class CaptureRunner implements Runnable {
         int pagesToday(boolean add);
 
         void convertGif(File video, File gif, MediaFetcher.Control control) throws IOException;
+
+        /** Whether other servers are slow too, so that X is not the reason. */
+        default boolean slowConnection(CaptureJob job) {
+            return false;
+        }
     }
 
     /** Times that tests shorten. */
     static final class Timing {
         long pageMs = 5_000;
+        /** X counts requests in windows of this length. */
+        long windowMs = 15 * 60_000;
         long rateLimitMs = 15 * 60_000;
-        long rateLimitMaxMs = 60 * 60_000;
+        long rateLimitMaxMs = 3 * 3600_000;
+        /** The first wait if X is slow or fails, without saying that there is a limit. */
+        long troubleMs = 5 * 60_000;
+        /** How long requests are sent at half the speed after X had a problem. */
+        long carefulMs = 30 * 60_000;
+        long slowMs = 6_000;
+        /** How long an answer with posts counts as a sign that X shows posts. */
+        long healthyMs = 45_000;
         long retryMs = 10_000;
+        long stuckMs = 60_000;
+        /** Longer waits are shown as a pause. */
+        long longRestMs = 60_000;
         long offlineCheckMs = 5_000;
         int pagesPerDay = 500;
+        /** The check leaves some requests for new downloads. */
+        int checkPagesPerDay = 400;
     }
 
-    private static final int EMPTY_PAGES_TO_END = 3;
-    /** A check for new posts has reached the saved ones after this many pages without a new post. */
-    private static final int KNOWN_PAGES_TO_STOP = 2;
-    /** More than X gives of any timeline. Only stops a timeline that never ends. */
-    private static final int KNOWN_PAGES_TO_END = 250;
-    private static final int ERRORS_TO_PAUSE = 3;
-    private static final int RATE_LIMITS_TO_STOP = 4;
     private static final int MEDIA_THREADS = 2;
 
     final CaptureJob job;
@@ -75,20 +86,32 @@ final class CaptureRunner implements Runnable {
     private long requestedResumeAt;
     private boolean resumeRequested;
     private boolean cancelRequested;
+    private boolean postponed;
     private volatile boolean stopMedia;
 
-    private final Set<String> knownPosts = new HashSet<>();
-    private final Set<String> neededParents = new HashSet<>();
-    private final Set<String> knownContexts = new HashSet<>();
-    private final Map<String, JSONObject> waitingContexts = new LinkedHashMap<>();
-    private int errors;
-    private int rateLimits;
-    private long lastPage;
+    private final PostCollector collector;
 
     CaptureRunner(CaptureJob job, Host host, Timing timing) {
         this.job = job;
         this.host = host;
         this.timing = timing;
+        collector = new PostCollector(job, host, timing, new PostCollector.Control() {
+            @Override
+            public void checkpoint() throws Cancelled {
+                CaptureRunner.this.checkpoint();
+            }
+
+            @Override
+            public void rest(long until) throws Cancelled {
+                CaptureRunner.this.rest(until);
+            }
+
+            @Override
+            public void pause(String reason, long resumeAt) throws Cancelled {
+                await(reason, resumeAt);
+                setRunning();
+            }
+        });
     }
 
     // region Control, called from other threads
@@ -120,6 +143,15 @@ final class CaptureRunner implements Runnable {
         }
     }
 
+    /** Stops the check for missed posts, so another profile can be captured. It goes on another time. */
+    void postpone() {
+        synchronized (lock) {
+            postponed = true;
+            stopMedia = true;
+            lock.notifyAll();
+        }
+    }
+
     /** Lets a waiting capture check the time again. */
     void wake() {
         synchronized (lock) {
@@ -129,29 +161,45 @@ final class CaptureRunner implements Runnable {
 
     // endregion
 
-    private static final class Cancelled extends Exception {
+    static class Cancelled extends Exception {
+    }
+
+    private static final class Postponed extends Cancelled {
     }
 
     @Override
     public void run() {
         try {
             boolean wasPaused = job.state().equals(CaptureJob.PAUSED);
+            // The page is complete, only the check goes on.
+            if (job.state().equals(CaptureJob.DONE) && job.phase().equals(CaptureJob.FINISH) && job.checking()) {
+                job.set("phase", CaptureJob.CHECK);
+            }
             long resumeAt = job.resumeAt();
             if (wasPaused && resumeAt > System.currentTimeMillis()) await(job.reason(), resumeAt);
             setRunning();
             CaptureLog.i("START", "@" + job.screenName() + ", about " + job.data.optLong("expected") + " posts, phase "
                     + job.phase() + ", options " + job.options());
-            load();
+            recount();
+            collector.load();
             if (job.count("kept") > 0) {
                 CaptureLog.i("RESUME", "Continues with " + job.count("kept") + " saved posts and " + job.count("files_done")
                         + " of " + job.count("files") + " files");
             }
-            if (job.phase().equals(CaptureJob.COLLECT)) collect();
-            if (job.phase().equals(CaptureJob.MEDIA)) media();
-            finish();
+            while (!work()) checkpoint();
+            job.set("state", CaptureJob.DONE);
+            job.save();
+            CaptureLog.i("DONE", "@" + job.screenName() + ": " + job.summary() + ", " + job.count("bytes") / 1024 / 1024 + " MB");
         } catch (Cancelled ex) {
-            job.set("state", CaptureJob.CANCELLED);
-            CaptureLog.i("CANCEL", "@" + job.screenName());
+            boolean later = ex instanceof Postponed;
+            // The archive itself is complete while it is only checked for missed posts.
+            if (job.checking()) {
+                job.set("state", CaptureJob.DONE);
+                if (!later) job.stopCheck();
+            } else {
+                job.set("state", CaptureJob.CANCELLED);
+            }
+            CaptureLog.i(later ? "LATER" : "CANCEL", "@" + job.screenName());
             saveQuietly();
         } catch (Throwable ex) {
             CaptureLog.e("FAILED", "@" + job.screenName(), ex);
@@ -160,6 +208,56 @@ final class CaptureRunner implements Runnable {
             job.set("resumeAt", 0L);
             saveQuietly();
         }
+        host.changed(job, true);
+    }
+
+    /** Does the work of one phase. Returns whether the capture is complete. */
+    private boolean work() throws Cancelled, IOException, JSONException {
+        switch (job.phase()) {
+            case CaptureJob.COLLECT:
+                collector.collect();
+                phase(CaptureJob.MEDIA);
+                return false;
+            case CaptureJob.MEDIA:
+                media();
+                job.set("unsaved", 0);
+                phase(CaptureJob.FINISH);
+                return false;
+            case CaptureJob.CHECK:
+                try {
+                    collector.check();
+                } catch (Cancelled ex) {
+                    if (ex instanceof Postponed || !stopCheck()) throw ex;
+                }
+                // The page is written again also without new posts, as it says what was compared.
+                phase(job.data.optLong("unsaved") > 0 ? CaptureJob.MEDIA : CaptureJob.FINISH);
+                return false;
+            default:
+                publish();
+                boolean filesOnly = job.data.remove("filesOnly") != null;
+                if (filesOnly || !job.checkDue(System.currentTimeMillis())) return true;
+                job.set("checking", true);
+                phase(CaptureJob.CHECK);
+                return false;
+        }
+    }
+
+    /** The user stops the check. What it found until then is still saved. */
+    private boolean stopCheck() {
+        synchronized (lock) {
+            if (!cancelRequested) return false;
+            cancelRequested = false;
+            stopMedia = false;
+        }
+        job.stopCheck();
+        CaptureLog.i("CHECK", "Stopped by the user after " + job.count("missed") + " missed posts");
+        setRunning();
+        return true;
+    }
+
+    private void phase(String phase) throws IOException {
+        job.set("phase", phase);
+        job.save();
         host.changed(job, true);
     }
 
@@ -184,12 +282,17 @@ final class CaptureRunner implements Runnable {
     private void checkpoint() throws Cancelled {
         long resumeAt;
         synchronized (lock) {
-            if (cancelRequested) throw new Cancelled();
+            stopIfAsked();
             if (!pauseRequested) return;
             resumeAt = requestedResumeAt;
         }
         await(CaptureJob.BY_USER, resumeAt);
         setRunning();
+    }
+
+    private void stopIfAsked() throws Cancelled {
+        if (cancelRequested) throw new Cancelled();
+        if (postponed) throw new Postponed();
     }
 
     /** Pauses for a reason. Returns once the capture goes on. */
@@ -202,13 +305,13 @@ final class CaptureRunner implements Runnable {
         job.set("reason", reason);
         job.set("resumeAt", resumeAt);
         saveQuietly();
-        CaptureLog.i(reason.equals(CaptureJob.RATE_LIMIT) ? "LIMIT" : "PAUSE", reason
+        CaptureLog.i("PAUSE", reason
                 + (resumeAt > 0 ? ", resumes " + new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date(resumeAt)) : ""));
         host.changed(job, true);
         boolean automatic = false;
         synchronized (lock) {
             while (true) {
-                if (cancelRequested) throw new Cancelled();
+                stopIfAsked();
                 if (resumeRequested) break;
                 if (pauseRequested && (!reason.equals(CaptureJob.BY_USER) || requestedResumeAt != resumeAt)) {
                     // Pressing pause while waiting for something else makes it a pause by the user.
@@ -257,7 +360,7 @@ final class CaptureRunner implements Runnable {
             long wait = until - System.currentTimeMillis();
             if (wait <= 0) return;
             synchronized (lock) {
-                if (pauseRequested || cancelRequested) continue;
+                if (pauseRequested || cancelRequested || postponed) continue;
                 try {
                     lock.wait(wait);
                 } catch (InterruptedException ex) {
@@ -265,20 +368,6 @@ final class CaptureRunner implements Runnable {
                 }
             }
         }
-    }
-
-    private void load() throws IOException {
-        job.read("posts.jsonl", post -> {
-            String kind = post.optString("kind");
-            if (kind.equals(XParser.KIND_CONTEXT)) {
-                knownContexts.add(post.optString("id"));
-            } else {
-                knownPosts.add(post.optString("id"));
-                JSONObject reply = post.optJSONObject("re");
-                if (reply != null) neededParents.add(reply.optString("id"));
-            }
-        });
-        recount();
     }
 
     private void recount() throws IOException {
@@ -293,355 +382,7 @@ final class CaptureRunner implements Runnable {
         job.count("own", counts[1]);
     }
 
-    // region Collecting
-
-    private void collect() throws Cancelled, IOException, JSONException {
-        List<String> feeds = new ArrayList<>();
-        if (job.option("posts", true)) feeds.add(XApi.POSTS);
-        if (job.option("replies", true)) feeds.add(XApi.REPLIES);
-        if (job.option("reposts", true)) feeds.add(XApi.REPOSTS);
-        if (job.option("images", true) || job.option("videos", true)) feeds.add(XApi.MEDIA);
-
-        // One page of each in turn, so a post limit does not leave the replies out.
-        boolean open = true;
-        while (open && !limitReached()) {
-            open = false;
-            for (String feed : feeds) {
-                if (limitReached()) break;
-                if (step(feed, null)) open = true;
-            }
-        }
-        if (!limitReached() && job.option("older", true) && !job.screenName().isEmpty()) search();
-
-        if (job.data.optString("end").isEmpty()) {
-            job.set("end", limitReached() ? "limit" : job.options().optLong("from") > 0 || job.options().optLong("to") > 0
-                    ? "dates" : "source");
-        }
-        job.set("phase", CaptureJob.MEDIA);
-        job.save();
-        CaptureLog.i("COLLECT", "Finished: " + job.count("own") + " own posts, " + job.count("kept") + " with reposts, "
-                + knownContexts.size() + " replied-to posts, end: " + job.data.optString("end"));
-        host.changed(job, true);
-    }
-
-    private boolean limitReached() {
-        long limit = job.options().optLong("limit");
-        return limit > 0 && job.count("kept") >= limit;
-    }
-
-    private JSONObject feed(String name) {
-        JSONObject feeds = job.data.optJSONObject("feeds");
-        try {
-            if (feeds == null) {
-                feeds = new JSONObject();
-                job.data.put("feeds", feeds);
-            }
-            JSONObject feed = feeds.optJSONObject(name);
-            if (feed == null) {
-                feed = new JSONObject();
-                feeds.put(name, feed);
-            }
-            return feed;
-        } catch (JSONException ex) {
-            throw new IllegalStateException(ex);
-        }
-    }
-
-    /** Loads one page of a timeline. Returns whether there is more. */
-    private boolean step(String name, String search) throws Cancelled, IOException, JSONException {
-        JSONObject feed = feed(name);
-        if (feed.optBoolean("done")) return false;
-        String query = feed.optString("query", name);
-        String cursor = feed.optString("cursor", "");
-
-        XParser.Page page = request(query, cursor.isEmpty() ? null : cursor, search);
-        if (page == null) {
-            // X does not know this query, or no longer answers it.
-            String fallback = name.equals(XApi.POSTS) ? XApi.POSTS_FALLBACK
-                    : name.equals(XApi.REPLIES) ? XApi.REPLIES_FALLBACK : null;
-            if (fallback != null && !query.equals(fallback) && cursor.isEmpty()) {
-                CaptureLog.i("COLLECT", query + " does not work, using " + fallback);
-                feed.put("query", fallback);
-                job.save();
-                return true;
-            }
-            if (feed.optBoolean("jumped") && !feed.optBoolean("walked")) {
-                walkAgain(feed, name);
-                return true;
-            }
-            feed.put("done", true).put("failed", true);
-            job.save();
-            return false;
-        }
-
-        int before = knownPosts.size();
-        long[] range = keep(page);
-        int added = knownPosts.size() - before;
-        feed.put("pages", feed.optInt("pages") + 1);
-        if (range[2] > 0) feed.put("seen", feed.optLong("seen") == 0 ? range[2] : Math.min(feed.optLong("seen"), range[2]));
-        String line = query + " #" + feed.optInt("pages") + ": " + page.posts.size() + " received, " + added + " new, "
-                + job.count("kept") + " in total";
-        if (limitReached()) {
-            // The rest of this page was not saved, so the next download starts with this page again.
-            job.save();
-            CaptureLog.i("PAGE", line + ", at your limit");
-            host.changed(job, false);
-            return true;
-        }
-
-        boolean nothing = page.posts.isEmpty();
-        boolean moved = page.cursor != null && !page.cursor.equals(cursor);
-        boolean last = page.ended || !moved;
-        if (nothing && feed.optBoolean("jumped") && !feed.optBoolean("walked")) {
-            walkAgain(feed, name);
-            return true;
-        }
-        int empty = nothing ? feed.optInt("empty") + 1 : 0;
-        int known = nothing || added > 0 ? 0 : feed.optInt("known") + 1;
-        feed.put("empty", empty).put("known", known).put("jumped", false);
-        if (page.cursor != null) feed.put("cursor", page.cursor);
-        boolean older = range[0] > 0 && range[1] == range[0];
-        boolean met = feed.optBoolean("stop") && known >= KNOWN_PAGES_TO_STOP;
-        boolean swept = search != null && feed.optLong("sweepEnd") > 0 && range[2] > 0 && range[2] <= feed.optLong("sweepEnd");
-        boolean end = last || empty >= EMPTY_PAGES_TO_END || older || met || swept || search == null && known >= KNOWN_PAGES_TO_END;
-        String reason = !end ? "" : ", end (" + (page.ended ? "X ended it" : !moved ? "no next page" : older ? "older than the dates"
-                : met || swept ? "reached saved posts" : "nothing in " + Math.max(empty, known) + " pages") + ")";
-        if (end && !continueEarlier(feed)) feed.put("done", true);
-        // The posts are on disk before the position moves on.
-        job.save();
-        CaptureLog.i("PAGE", line + reason + (end && !feed.optBoolean("done") ? ", continuing where an earlier download stopped" : ""));
-        host.changed(job, false);
-        return !feed.optBoolean("done");
-    }
-
-    /** Goes to a place in the timeline where an earlier download stopped. Returns false if there is none. */
-    private static boolean continueEarlier(JSONObject feed) throws JSONException {
-        JSONArray later = feed.optJSONArray("later");
-        if (later == null || later.length() == 0) return false;
-        JSONObject place = (JSONObject) later.remove(later.length() - 1);
-        feed.put("cursor", place.getString("c")).put("stop", place.optBoolean("s")).put("empty", 0).put("known", 0).put("jumped", true);
-        return true;
-    }
-
-    /** Reads a timeline from the start, past the saved posts, because X does not know the saved place any more. */
-    private void walkAgain(JSONObject feed, String name) throws IOException, JSONException {
-        CaptureLog.i("COLLECT", name + ": X does not continue at the saved place, reading it from the start");
-        feed.put("cursor", "").put("stop", false).put("later", new JSONArray()).put("empty", 0).put("known", 0)
-                .put("jumped", false).put("walked", true);
-        job.save();
-    }
-
-    /**
-     * Timelines leave posts out and end early for large accounts. The search first looks for posts
-     * older than the saved ones, in windows that end at the oldest post known so far. If posts are
-     * still missing, it goes through the time of the saved posts too.
-     */
-    private void search() throws Cancelled, IOException, JSONException {
-        JSONObject feed = feed(XApi.SEARCH);
-        long from = job.options().optLong("from"), to = job.options().optLong("to");
-        while (!feed.optBoolean("finished") && !limitReached()) {
-            boolean sweep = feed.optLong("sweepEnd") > 0;
-            String query = feed.optString("search", "");
-            if (query.isEmpty()) {
-                long start = sweep ? feed.optLong("sweepAt") : oldestOwn();
-                if (start == 0) start = to > 0 ? to : System.currentTimeMillis();
-                query = searchQuery(start + 24 * 3600_000L, from);
-                // A day with many posts fills a whole window. The next one starts at the day before.
-                if (sweep && query.equals(feed.optString("last"))) query = searchQuery(start, from);
-                if (query.equals(feed.optString("last"))) {
-                    if (!startSweep(feed, sweep)) break;
-                    continue;
-                }
-                feed.put("search", query).put("last", query).put("cursor", "").put("done", false).put("empty", 0)
-                        .put("known", 0).put("seen", 0).put("before", knownPosts.size());
-                CaptureLog.i("SEARCH", query);
-                job.save();
-            }
-            boolean more = true;
-            while (more && !limitReached()) more = step(XApi.SEARCH, query);
-            if (limitReached()) break;
-            feed.put("search", "");
-            long seen = feed.optLong("seen");
-            boolean going = sweep ? seen > feed.optLong("sweepEnd") : knownPosts.size() > feed.optInt("before");
-            if (sweep) feed.put("sweepAt", seen);
-            if (feed.optBoolean("failed")) feed.put("finished", true);
-            else if (!going) startSweep(feed, sweep);
-            job.save();
-        }
-    }
-
-    private String searchQuery(long until, long from) {
-        return "from:" + job.screenName() + " until:" + day(until) + (from > 0 ? " since:" + day(from) : "");
-    }
-
-    /** Starts the search through the time of the saved posts. Returns false if the search is finished instead. */
-    private boolean startSweep(JSONObject feed, boolean swept) throws IOException, JSONException {
-        long missing = job.data.optLong("expected") - job.count("kept"), oldest = oldestOwn();
-        boolean start = !swept && missing > 0 && oldest > 0;
-        // A search page has fewer posts than a timeline page. The files should not wait for tomorrow.
-        if (start && host.pagesToday(false) + job.count("kept") / 12 + 10 > timing.pagesPerDay * 4 / 5) {
-            CaptureLog.i("SEARCH", missing + " posts may be missing, but looking for them takes too many pages for today");
-            start = false;
-        }
-        if (!start) {
-            feed.put("finished", true);
-            job.save();
-            return false;
-        }
-        CaptureLog.i("SEARCH", missing + " posts may be missing, looking through all dates");
-        feed.put("sweepEnd", oldest).put("sweepAt", 0).put("last", "").put("search", "");
-        job.save();
-        return true;
-    }
-
-    private long oldestOwn() throws IOException {
-        long[] oldest = {0};
-        job.read("posts.jsonl", post -> {
-            String kind = post.optString("kind");
-            if (!kind.equals(XParser.KIND_POST) && !kind.equals(XParser.KIND_REPLY)) return;
-            long time = post.optLong("t");
-            if (time > 0 && (oldest[0] == 0 || time < oldest[0])) oldest[0] = time;
-        });
-        return oldest[0];
-    }
-
-    private static String day(long time) {
-        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-        format.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return format.format(new Date(time));
-    }
-
-    /** Saves the wanted posts of a page. Returns how many own posts it had, how many are too old, and the oldest time. */
-    private long[] keep(XParser.Page page) throws IOException, JSONException {
-        long from = job.options().optLong("from"), to = job.options().optLong("to");
-        boolean posts = job.option("posts", true), replies = job.option("replies", true),
-                reposts = job.option("reposts", true), parents = job.option("parents", true);
-        long limit = job.options().optLong("limit");
-        List<JSONObject> lines = new ArrayList<>();
-        long own = 0, old = 0, oldest = 0;
-        long kept = job.count("kept"), ownKept = job.count("own");
-        for (JSONObject post : page.posts) {
-            String id = post.getString("id"), kind = post.getString("kind");
-            if (kind.equals(XParser.KIND_OTHER)) {
-                if (parents && !knownContexts.contains(id)) waitingContexts.put(id, post);
-                continue;
-            }
-            own++;
-            long time = post.optLong("t");
-            if (time > 0 && (oldest == 0 || time < oldest)) oldest = time;
-            if (from > 0 && time < from) {
-                old++;
-                continue;
-            }
-            if (to > 0 && time > to) continue;
-            boolean wanted = kind.equals(XParser.KIND_REPOST) ? reposts : kind.equals(XParser.KIND_REPLY) ? replies : posts;
-            if (!wanted || knownPosts.contains(id) || limit > 0 && kept >= limit) continue;
-            knownPosts.add(id);
-            kept++;
-            if (!kind.equals(XParser.KIND_REPOST)) ownKept++;
-            JSONObject reply = post.optJSONObject("re");
-            if (reply != null) neededParents.add(reply.optString("id"));
-            lines.add(post);
-        }
-        List<String> used = new ArrayList<>();
-        for (Map.Entry<String, JSONObject> context : waitingContexts.entrySet()) {
-            if (!neededParents.contains(context.getKey())) continue;
-            lines.add(context.getValue().put("kind", XParser.KIND_CONTEXT));
-            knownContexts.add(context.getKey());
-            used.add(context.getKey());
-        }
-        for (String id : used) waitingContexts.remove(id);
-        if (waitingContexts.size() > 2000) waitingContexts.clear();
-        job.append("posts.jsonl", lines);
-        job.count("kept", kept);
-        job.count("own", ownKept);
-        if (page.author != null) job.set("author", page.author);
-        return new long[]{own, old, oldest};
-    }
-
-    /** Requests a page until X answers. Returns null if X rejects the query itself. */
-    private XParser.Page request(String query, String cursor, String search) throws Cancelled, IOException {
-        while (true) {
-            rest(lastPage + timing.pageMs);
-            if (!host.online()) {
-                await(CaptureJob.OFFLINE, 0);
-                setRunning();
-                continue;
-            }
-            if (!XApi.ready()) {
-                await(CaptureJob.NEEDS_APP, 0);
-                setRunning();
-                continue;
-            }
-            if (host.pagesToday(false) >= timing.pagesPerDay) {
-                await(CaptureJob.DAILY, tomorrow());
-                setRunning();
-                continue;
-            }
-            lastPage = System.currentTimeMillis();
-            String problem;
-            Throwable cause = null;
-            try {
-                host.pagesToday(true);
-                XApi.Result result = XApi.page(query, job.userId(), cursor, search);
-                XParser.Page page = result.code == 200 ? XParser.parse(result.body, job.userId()) : null;
-                if (result.code == 429 || page != null && page.rateLimited && page.posts.isEmpty()) {
-                    long now = System.currentTimeMillis();
-                    rateLimits++;
-                    CaptureLog.i("LIMIT", "HTTP " + result.code + ", X says "
-                            + (result.resetAt > 0 ? (result.resetAt - now) / 1000 + " s" : "nothing") + ", " + rateLimits + " in a row");
-                    long resumeAt = result.resetAt > now ? result.resetAt + 2_000
-                            : now + Math.min(timing.rateLimitMaxMs, timing.rateLimitMs << Math.min(4, rateLimits - 1));
-                    await(CaptureJob.RATE_LIMIT, rateLimits >= RATE_LIMITS_TO_STOP ? 0 : resumeAt);
-                    if (rateLimits >= RATE_LIMITS_TO_STOP) rateLimits = 0;
-                    setRunning();
-                    continue;
-                }
-                if (result.code == 401 || result.code == 403 || page != null && page.signInRefused) {
-                    CaptureLog.e("REFUSED", "HTTP " + result.code + " " + (page == null ? shorten(result.body) : page.error), null);
-                    await(CaptureJob.REFUSED, 0);
-                    setRunning();
-                    continue;
-                }
-                if (page != null && page.hasTimeline) {
-                    if (page.error != null) CaptureLog.i("PAGE", "X reported: " + page.error);
-                    errors = 0;
-                    rateLimits = 0;
-                    return page;
-                }
-                problem = "HTTP " + result.code + " " + (page != null && page.error != null ? page.error : shorten(result.body));
-                if (result.code >= 400 && result.code < 500 || page != null) {
-                    errors++;
-                    CaptureLog.e("PAGE", query + ": " + problem, null);
-                    // Twice, as X sometimes answers a good query with an error.
-                    if (errors >= 2) {
-                        errors = 0;
-                        return null;
-                    }
-                    rest(System.currentTimeMillis() + timing.retryMs);
-                    continue;
-                }
-            } catch (IOException | JSONException ex) {
-                problem = "Connection failed";
-                cause = ex;
-            }
-            errors++;
-            CaptureLog.e("PAGE", query + ": " + problem + ", " + errors + " in a row", cause);
-            if (errors >= ERRORS_TO_PAUSE && host.online()) {
-                errors = 0;
-                await(CaptureJob.ERRORS, 0);
-                setRunning();
-            } else {
-                rest(System.currentTimeMillis() + timing.retryMs);
-            }
-        }
-    }
-
-    private static String shorten(String text) {
-        return text.length() <= 200 ? text : text.substring(0, 200);
-    }
-
-    private static long tomorrow() {
+    static long tomorrow() {
         java.util.Calendar calendar = java.util.Calendar.getInstance();
         calendar.add(java.util.Calendar.DAY_OF_YEAR, 1);
         calendar.set(java.util.Calendar.HOUR_OF_DAY, 0);
@@ -649,7 +390,6 @@ final class CaptureRunner implements Runnable {
         return calendar.getTimeInMillis();
     }
 
-    // endregion
     // region Media
 
     private static final class Item {
@@ -917,14 +657,14 @@ final class CaptureRunner implements Runnable {
 
     // endregion
 
-    private void finish() throws Cancelled, IOException, JSONException {
+    /** Writes the offline page. */
+    private void publish() throws Cancelled, IOException, JSONException {
         while (true) {
             checkpoint();
             host.changed(job, true);
             try {
                 recount();
                 job.set("finished", System.currentTimeMillis());
-                if (job.data.has("base")) job.set("added", job.count("kept") - job.data.optLong("base"));
                 new ArchiveWriter(job, host.tree(job)).write(saved());
                 break;
             } catch (IOException ex) {
@@ -933,9 +673,7 @@ final class CaptureRunner implements Runnable {
                 setRunning();
             }
         }
-        job.set("state", CaptureJob.DONE);
         job.save();
-        CaptureLog.i("DONE", "@" + job.screenName() + ": " + job.summary() + ", " + job.count("bytes") / 1024 / 1024 + " MB");
     }
 
     /** Puts files that failed back in line. */
@@ -950,6 +688,7 @@ final class CaptureRunner implements Runnable {
         }
         for (String key : failed) lines.add(new JSONObject().put("k", key).put("s", "again"));
         job.append("media.jsonl", lines);
+        job.set("filesOnly", true);
         job.set("phase", CaptureJob.MEDIA);
     }
 
@@ -960,39 +699,5 @@ final class CaptureRunner implements Runnable {
         int count = 0;
         for (JSONObject line : last.values()) if (line.has("gifError")) count++;
         return count;
-    }
-
-    /**
-     * Makes a finished capture look for posts that are not saved yet: the ones since the last time,
-     * and then the ones from where it stopped before.
-     */
-    static void update(CaptureJob job) throws JSONException {
-        boolean places = job.data.optInt("v") >= CaptureJob.VERSION;
-        JSONObject old = job.data.optJSONObject("feeds"), feeds = new JSONObject();
-        for (String name : new String[]{XApi.POSTS, XApi.REPLIES, XApi.REPOSTS, XApi.MEDIA}) {
-            JSONObject feed = old == null ? null : old.optJSONObject(name);
-            JSONObject next = new JSONObject();
-            if (feed != null && !feed.optString("query").isEmpty()) next.put("query", feed.optString("query"));
-            if (feed != null && places) {
-                JSONArray later = feed.optJSONArray("later");
-                if (later == null) later = new JSONArray();
-                String cursor = feed.optString("cursor");
-                if (!feed.optBoolean("done")) {
-                    // Without a position nothing was read yet, so there is nothing to stop at.
-                    if (cursor.isEmpty()) next.put("stop", feed.optBoolean("stop"));
-                    else later.put(new JSONObject().put("c", cursor).put("s", feed.optBoolean("stop")));
-                }
-                if (feed.optBoolean("done") || !cursor.isEmpty()) next.put("stop", true);
-                next.put("later", later);
-            }
-            feeds.put(name, next);
-        }
-        JSONObject search = old == null ? null : old.optJSONObject(XApi.SEARCH);
-        if (search != null && places && !search.optBoolean("failed")) feeds.put(XApi.SEARCH, search);
-        job.set("feeds", feeds);
-        job.set("v", CaptureJob.VERSION);
-        job.set("base", job.count("kept"));
-        job.set("phase", CaptureJob.COLLECT);
-        job.set("end", "");
     }
 }

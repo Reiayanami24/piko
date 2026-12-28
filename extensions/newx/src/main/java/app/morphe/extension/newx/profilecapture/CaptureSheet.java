@@ -69,7 +69,7 @@ final class CaptureSheet {
         body.addView(CaptureUi.toggle(activity, "Reposts", null, CapturePrefs.REPOSTS, true, null));
         body.addView(CaptureUi.toggle(activity, "Images", null, CapturePrefs.IMAGES, true, null));
         body.addView(CaptureUi.toggle(activity, "Videos and GIFs", null, CapturePrefs.VIDEOS, true, null));
-        body.addView(CaptureUi.toggle(activity, "Search for older posts", "When the profile itself has no more", CapturePrefs.OLDER, true, null));
+        body.addView(CaptureUi.toggle(activity, "Check for missed posts", "Afterwards, with X's search. It finds older posts too", CapturePrefs.OLDER, true, null));
 
         CaptureUi.Row[] rows = new CaptureUi.Row[5];
         long[] dates = new long[2];
@@ -146,13 +146,22 @@ final class CaptureSheet {
                 .put("hide", CapturePrefs.bool(context, CapturePrefs.HIDE_FROM_GALLERY, true));
     }
 
-    private static boolean start(Activity activity, Profile profile, long from, long to) {
-        if (CaptureService.busy()) {
-            CaptureJob active = CaptureService.active();
-            Utils.showToastLong(active == null ? "A zip export is running. Try again when it is done"
-                    : "@" + active.screenName() + " is being captured. One profile at a time");
-            return false;
+    /** Whether something else has to end before this profile can be changed. Tells the user if so. */
+    private static boolean mustWait(String userId) {
+        CaptureJob active = CaptureService.active();
+        if (active != null && active.userId().equals(userId)) {
+            // Its check can start by itself while the sheet is open.
+            Utils.showToastLong("@" + active.screenName() + " is being " + (active.checking() ? "checked. Stop that first" : "captured"));
+            return true;
         }
+        if (!CaptureService.blocked()) return false;
+        Utils.showToastLong(active == null ? "A zip export is running. Try again when it is done"
+                : "@" + active.screenName() + " is being captured. One profile at a time");
+        return true;
+    }
+
+    private static boolean start(Activity activity, Profile profile, long from, long to) {
+        if (mustWait(profile.id)) return false;
         try {
             JSONObject options = optionsOf(activity, from, to);
             if (!options.optBoolean("posts") && !options.optBoolean("replies") && !options.optBoolean("reposts")) {
@@ -208,7 +217,8 @@ final class CaptureSheet {
                 if (loaded.count("bytes") > 0) text += "\n" + CaptureService.size(loaded.count("bytes"));
                 status.summary.setText(text);
                 // Buttons are only replaced when they change, so a tap is never lost.
-                String state = live + loaded.state() + loaded.reason() + (loaded.resumeAt() > 0) + (zip != null) + loaded.count("files_failed");
+                String state = live + loaded.state() + loaded.reason() + (loaded.resumeAt() > 0) + (zip != null) + loaded.count("files_failed")
+                        + loaded.checking();
                 if (!state.equals(shown[0])) {
                     shown[0] = state;
                     actions.removeAllViews();
@@ -235,13 +245,18 @@ final class CaptureSheet {
         }
         if (live) {
             boolean paused = job.state().equals(CaptureJob.PAUSED);
-            boolean limited = paused && job.reason().equals(CaptureJob.RATE_LIMIT) && job.resumeAt() > 0;
-            if (paused && !limited) {
+            boolean checking = job.checking();
+            if (checking) CaptureUi.buttons(list, CaptureUi.button(activity, "Open offline page", main, () -> open(activity, job)));
+            if (paused && !job.waitsForX()) {
                 CaptureUi.buttons(list, CaptureUi.button(activity, "Resume now", main, () -> CaptureService.resume(activity, job.userId())));
                 if (job.reason().equals(CaptureJob.FOLDER)) CaptureUi.buttons(list, folderButton(activity, job, true));
             }
-            CaptureUi.buttons(list, CaptureUi.button(activity, paused ? "Change resume time" : "Pause", paused ? other : main,
+            CaptureUi.buttons(list, CaptureUi.button(activity, paused ? "Change resume time" : "Pause", paused || checking ? other : main,
                     () -> CaptureUi.pickPause(activity)));
+            if (checking) {
+                CaptureUi.buttons(list, CaptureUi.button(activity, "Stop checking", other, CaptureService::cancel));
+                return;
+            }
             CaptureUi.buttons(list, CaptureUi.button(activity, "Cancel download", other, () -> CaptureUi.confirm(activity,
                     "Cancel this download?", "What was saved so far stays. You can continue it later.", "Cancel download", true,
                     CaptureService::cancel)));
@@ -250,18 +265,14 @@ final class CaptureSheet {
         boolean done = job.state().equals(CaptureJob.DONE);
         if (done) {
             CaptureUi.buttons(list, CaptureUi.button(activity, "Open offline page", main, () -> open(activity, job)));
-            CaptureUi.buttons(list, CaptureUi.button(activity, job.data.optString("end").equals("limit") ? "Get more posts" : "Get new posts", other, () -> {
-                try {
-                    CaptureRunner.update(job);
-                    if (profile != null) job.set("expected", profile.posts);
-                    // The limit counts what is saved already.
-                    int limit = limit(activity);
-                    job.options().put("limit", limit == 0 ? 0 : limit + job.count("kept"));
-                } catch (JSONException ex) {
-                    CaptureLog.e("JOB", "Cannot look for posts", ex);
-                }
-                again(activity, job);
-            }));
+            CaptureUi.buttons(list, CaptureUi.button(activity, job.data.optString("end").equals("limit") ? "Get more posts" : "Get new and missed posts", other,
+                    () -> update(activity, job, profile, false)));
+            JSONObject check = job.data.optJSONObject("check");
+            if (check != null && check.optBoolean("finished")) {
+                CaptureUi.buttons(list, CaptureUi.button(activity, "Check everything again", other, () -> CaptureUi.confirm(activity,
+                        "Check everything again?", "What was compared with X before is compared once more. This only helps if you think that posts are missing.",
+                        "Check", false, () -> update(activity, job, profile, true))));
+            }
             int gifs = 0;
             try {
                 gifs = CaptureRunner.unconvertedGifs(job);
@@ -271,6 +282,7 @@ final class CaptureSheet {
             if (job.count("files_failed") > 0 || gifs > 0) {
                 String retry = job.count("files_failed") > 0 ? "Retry failed files" : "Convert " + gifs + (gifs == 1 ? " missing GIF" : " missing GIFs");
                 CaptureUi.buttons(list, CaptureUi.button(activity, retry, other, () -> {
+                    if (mustWait(job.userId())) return;
                     try {
                         CaptureRunner.retryFailed(job);
                         again(activity, job);
@@ -283,8 +295,7 @@ final class CaptureSheet {
                     || job.data.optJSONObject("author") != null && job.data.optJSONObject("author").optBoolean("protected");
             if (!locked) {
                 CaptureUi.buttons(list, CaptureUi.button(activity, "Make a zip for PC", other, () -> {
-                    if (CaptureService.busy()) Utils.showToastLong("Wait until the running download is done");
-                    else CaptureService.zip(activity, job.userId());
+                    if (!mustWait(job.userId())) CaptureService.zip(activity, job.userId());
                 }));
             }
         } else {
@@ -300,11 +311,25 @@ final class CaptureSheet {
         CaptureUi.buttons(list, CaptureUi.button(activity, "Remove", other, () -> remove(activity, dialog, job)));
     }
 
-    private static void again(Activity activity, CaptureJob job) {
-        if (CaptureService.busy()) {
-            Utils.showToastLong("Wait until the running download is done");
-            return;
+    private static void update(Activity activity, CaptureJob job, Profile profile, boolean everything) {
+        if (mustWait(job.userId())) return;
+        try {
+            if (everything) PostCollector.checkAgain(job);
+            else PostCollector.update(job);
+            if (profile != null) job.set("expected", profile.posts);
+            // Archives of older versions were made without the check.
+            job.options().put("older", CapturePrefs.bool(activity, CapturePrefs.OLDER, true));
+            // The limit counts what is saved already.
+            int limit = limit(activity);
+            job.options().put("limit", limit == 0 ? 0 : limit + job.count("kept"));
+        } catch (JSONException ex) {
+            CaptureLog.e("JOB", "Cannot look for posts", ex);
         }
+        again(activity, job);
+    }
+
+    private static void again(Activity activity, CaptureJob job) {
+        if (mustWait(job.userId())) return;
         job.set("state", CaptureJob.RUNNING);
         try {
             job.save();
@@ -336,9 +361,11 @@ final class CaptureSheet {
     private static void remove(Activity activity, DialogView dialog, CaptureJob job) {
         CaptureUi.choose(activity, "Remove @" + job.screenName(),
                 new String[]{"Remove from this list, keep the files", "Delete the files too"}, -1, index -> {
+                    if (mustWait(job.userId())) return;
                     if (index == 0) {
                         job.deleteState();
                         dialog.dismiss();
+                        CaptureService.changed();
                         return;
                     }
                     CaptureUi.confirm(activity, "Delete the files?", "The folder " + CaptureService.folder(job)
@@ -350,6 +377,7 @@ final class CaptureSheet {
                                 new SafTree(activity, android.net.Uri.parse(job.data.optString("tree")), "").delete(CaptureService.folder(job));
                                 CaptureLog.i("DELETE", CaptureService.folder(job) + (tree.size("index.html") < 0 ? "" : ", files are left"));
                                 job.deleteState();
+                                Utils.runOnMainThread(CaptureService::changed);
                             } catch (IOException ex) {
                                 CaptureLog.e("DELETE", "Failed", ex);
                                 Utils.showToastLong("The files could not be deleted");

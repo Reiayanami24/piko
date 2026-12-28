@@ -29,20 +29,29 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 import app.morphe.extension.crimera.downloader.engine.DestinationCheck;
+import app.morphe.extension.newx.misc.NewXInAppNotification;
+import app.morphe.extension.newx.utils.NewXUtils;
 
 /** Runs a capture or a zip export in the background and shows it in a notification. */
 public final class CaptureService extends Service {
     private static final String CHANNEL = "piko_profile_capture";
+    /** For what the user should notice at once. The other channel is silent, as it changes all the time. */
+    private static final String ALERTS = "piko_profile_capture_alerts";
     private static final int NOTIFICATION = 0x50494B50;
     private static final int RESULT_NOTIFICATION = 0x50494B51;
+    private static final int ALERT_NOTIFICATION = 0x50494B52;
     private static final String RUN = "piko.capture.RUN";
     private static final String RECOVER = "piko.capture.RECOVER";
     private static final String PAUSE = "piko.capture.PAUSE";
@@ -62,13 +71,20 @@ public final class CaptureService extends Service {
     private static volatile String zipUser;
     private static volatile boolean zipCancelled;
     private static volatile String zipText = "";
+    private static final CaptureRunner.Timing TIMING = new CaptureRunner.Timing();
     private static final int RECOVERIES = 3;
     private static final long RECOVERY_RETRY_MS = 10_000;
     private static volatile boolean recovered;
     private static long nextRecovery;
+    /** When a check for missed posts goes on that used up its requests of the day. */
+    private static volatile long nextCheck = Long.MAX_VALUE;
+    /** What the user started while a check was running, which has to stop first. */
+    private static String queuedAction;
+    private static String queuedUser;
 
     private PowerManager.WakeLock wakeLock;
     private long lastNotification;
+    private long alertedUntil;
 
     // region Used by the screens
 
@@ -96,6 +112,12 @@ public final class CaptureService extends Service {
 
     static boolean busy() {
         return runner != null || zipUser != null;
+    }
+
+    /** Whether the user has to wait before starting something. A check for missed posts makes room. */
+    static boolean blocked() {
+        CaptureJob active = active();
+        return zipUser != null || active != null && !active.checking();
     }
 
     static void run(Context context, String userId) {
@@ -137,15 +159,15 @@ public final class CaptureService extends Service {
      * is done, because Android does not let the app start this work while it is in the background.
      */
     static void recover(Context context) {
-        if (recovered || context == null) return;
+        long now = System.currentTimeMillis();
+        if (recovered && now < nextCheck || context == null) return;
         synchronized (CaptureService.class) {
-            long now = System.currentTimeMillis();
-            if (recovered || now < nextRecovery) return;
+            if (recovered && now < nextCheck || now < nextRecovery) return;
             nextRecovery = now + RECOVERY_RETRY_MS;
         }
         new Thread(() -> {
             try {
-                if (recoverNow(context)) recovered = true;
+                recovered = recoverNow(context);
             } catch (Throwable ex) {
                 recovered = true;
                 CaptureLog.e("RESUME", "Cannot continue", ex);
@@ -161,8 +183,10 @@ public final class CaptureService extends Service {
      */
     static boolean recoverNow(Context context) throws IOException {
         // Started by the alarm or the user already.
+        nextCheck = Long.MAX_VALUE;
         if (busy() || !CapturePrefs.enabled(context)) return true;
-        for (CaptureJob job : CaptureJob.all(jobs(context))) {
+        List<CaptureJob> jobs = CaptureJob.all(jobs(context));
+        for (CaptureJob job : jobs) {
             String name = "@" + job.screenName();
             boolean running = job.state().equals(CaptureJob.RUNNING);
             if (!running && !job.state().equals(CaptureJob.PAUSED)) continue;
@@ -195,6 +219,18 @@ public final class CaptureService extends Service {
             }
             return false;
         }
+        // Nothing was interrupted, so there is time for checks that are not finished.
+        long now = System.currentTimeMillis(), next = Long.MAX_VALUE;
+        for (CaptureJob job : jobs) {
+            JSONObject check = job.data.optJSONObject("check");
+            if (!job.state().equals(CaptureJob.DONE) || check == null) continue;
+            if (job.checkDue(now)) {
+                CaptureLog.i("RESUME", "The check of @" + job.screenName() + " for missed posts goes on");
+                return send(context, RECOVER, job.userId());
+            }
+            if (job.checkDue(Long.MAX_VALUE)) next = Math.min(next, check.optLong("next"));
+        }
+        nextCheck = next;
         return true;
     }
 
@@ -223,6 +259,8 @@ public final class CaptureService extends Service {
         NotificationChannel channel = new NotificationChannel(CHANNEL, "Profile capture", NotificationManager.IMPORTANCE_LOW);
         channel.setShowBadge(false);
         manager().createNotificationChannel(channel);
+        manager().createNotificationChannel(new NotificationChannel(ALERTS, "Profile capture: X limits requests",
+                NotificationManager.IMPORTANCE_HIGH));
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "piko:profile-capture");
         wakeLock.setReferenceCounted(false);
@@ -286,23 +324,52 @@ public final class CaptureService extends Service {
 
     // region Capture
 
+    /** Returns true if a check runs, which then makes room for what the user started. */
+    private boolean queue(String action, CaptureJob job) {
+        CaptureRunner current = runner;
+        if (current == null || !current.job.checking() || action.equals(RUN) && current.job.userId().equals(job.userId())) return false;
+        queuedAction = action;
+        queuedUser = job.userId();
+        current.postpone();
+        return true;
+    }
+
     private void begin(CaptureJob job) {
-        if (busy()) return;
-        CaptureRunner next = new CaptureRunner(job, new Host(), new CaptureRunner.Timing());
+        if (queue(RUN, job) || busy()) return;
+        CaptureRunner next = new CaptureRunner(job, new Host(), TIMING);
         runner = next;
         Thread thread = new Thread(() -> {
             try {
                 next.run();
             } finally {
-                MAIN.post(() -> {
-                    if (runner == next) runner = null;
-                    result(next.job);
-                    stop();
-                    changed();
-                });
+                MAIN.post(() -> finished(next));
             }
         }, "piko-capture");
         thread.start();
+    }
+
+    private void finished(CaptureRunner ended) {
+        if (runner == ended) runner = null;
+        alert(ended.job);
+        String action = queuedAction, user = queuedUser;
+        queuedAction = queuedUser = null;
+        CaptureJob next = user == null ? null : CaptureJob.load(jobs(this), user);
+        if (next != null) {
+            foreground(next);
+            if (action.equals(ZIP)) beginZip(next);
+            else begin(next);
+        } else {
+            result(ended.job);
+            stop();
+        }
+        lookAgain();
+        changed();
+    }
+
+    /** An archive may have a check to go on with, now that nothing else runs. */
+    private static void lookAgain() {
+        nextRecovery = 0;
+        recovered = false;
     }
 
     private final class Host implements CaptureRunner.Host {
@@ -337,8 +404,34 @@ public final class CaptureService extends Service {
                 if (!waiting && !wakeLock.isHeld()) wakeLock.acquire(12 * 3600_000L);
                 if (waiting && job.resumeAt() > 0) alarm(job);
                 manager().notify(NOTIFICATION, notification(job));
+                alert(job);
                 CaptureService.changed();
             });
+        }
+
+        @Override
+        public boolean slowConnection(CaptureJob job) {
+            // X's picture server is not part of what it limits, and needs no account.
+            JSONObject author = job.data.optJSONObject("author");
+            String picture = author == null ? "" : author.optString("a");
+            if (picture.isEmpty()) return false;
+            long started = System.nanoTime();
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(picture).openConnection();
+                connection.setConnectTimeout(8_000);
+                connection.setReadTimeout(8_000);
+                connection.setUseCaches(false);
+                try (InputStream input = connection.getInputStream()) {
+                    byte[] buffer = new byte[8 * 1024];
+                    while (input.read(buffer) > 0) continue;
+                }
+                return System.nanoTime() - started > 2_500_000_000L;
+            } catch (IOException ex) {
+                return true;
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
         }
 
         @Override
@@ -384,7 +477,7 @@ public final class CaptureService extends Service {
     // region Zip
 
     private void beginZip(CaptureJob job) {
-        if (busy()) return;
+        if (queue(ZIP, job) || busy()) return;
         zipUser = job.userId();
         zipCancelled = false;
         zipText = "Preparing the zip";
@@ -407,6 +500,7 @@ public final class CaptureService extends Service {
                 zipUser = null;
                 message("Zip of @" + job.screenName(), message);
                 stop();
+                lookAgain();
                 changed();
             });
         }, "piko-capture-zip");
@@ -457,7 +551,7 @@ public final class CaptureService extends Service {
     // endregion
     // region Notifications
 
-    private static void changed() {
+    static void changed() {
         for (Listener listener : LISTENERS) listener.onCaptureChanged();
     }
 
@@ -491,9 +585,9 @@ public final class CaptureService extends Service {
             return builder.setContentTitle("Zip of @" + job.screenName()).setContentText(zipText)
                     .addAction(action("Cancel", CANCEL, job)).build();
         }
-        boolean paused = job.state().equals(CaptureJob.PAUSED);
-        String text = job.status(CaptureService::clock);
-        builder.setContentTitle((paused ? "Paused: @" : "Capturing @") + job.screenName())
+        boolean paused = job.state().equals(CaptureJob.PAUSED), checking = job.checking();
+        String text = job.status(CaptureService::clock) + (checking ? "\nYou can open the archive already" : "");
+        builder.setContentTitle((paused ? "Paused: @" : checking ? "Checking @" : "Capturing @") + job.screenName())
                 .setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text));
         if (paused) {
             builder.setSmallIcon(android.R.drawable.ic_media_pause);
@@ -502,16 +596,40 @@ public final class CaptureService extends Service {
                 builder.setShowWhen(true).setWhen(job.resumeAt()).setUsesChronometer(true).setChronometerCountDown(true);
             }
             // Asking again before a rate limit ends would only make it longer.
-            if (!job.reason().equals(CaptureJob.RATE_LIMIT) || job.resumeAt() == 0) {
+            if (!job.waitsForX()) {
                 builder.addAction(action("Resume now", RESUME, job));
             }
         } else {
             long files = job.count("files");
             boolean media = job.phase().equals(CaptureJob.MEDIA) && files > 0;
-            builder.setProgress(media ? (int) files : 0, media ? (int) job.count("files_done") : 0, !media);
+            JSONObject check = job.phase().equals(CaptureJob.CHECK) ? job.data.optJSONObject("check") : null;
+            int total = check == null || check.has("lists") ? 0 : check.optInt("total");
+            if (total > 0) builder.setProgress(total, Math.min(total, check.optInt("done")), false);
+            else builder.setProgress(media ? (int) files : 0, media ? (int) job.count("files_done") : 0, !media);
             builder.addAction(action("Pause", PAUSE, job));
         }
-        return builder.addAction(action("Cancel", CANCEL, job)).build();
+        return builder.addAction(action(checking ? "Stop checking" : "Cancel", CANCEL, job)).build();
+    }
+
+    /** Tells the user once when X makes the capture wait, also if the notification list is not open. */
+    private void alert(CaptureJob job) {
+        if (!job.state().equals(CaptureJob.PAUSED) || !job.reason().equals(CaptureJob.RATE_LIMIT)) {
+            if (alertedUntil != 0) manager().cancel(ALERT_NOTIFICATION);
+            alertedUntil = 0;
+            return;
+        }
+        if (alertedUntil == job.resumeAt()) return;
+        alertedUntil = job.resumeAt();
+        String title = job.trouble();
+        String text = "@" + job.screenName() + " is paused until " + clock(job.resumeAt()) + " and goes on by itself";
+        Notification.Builder builder = new Notification.Builder(this, ALERTS)
+                .setSmallIcon(android.R.drawable.stat_sys_warning).setAutoCancel(true)
+                .setContentTitle(title).setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
+                .setTimeoutAfter(Math.max(1_000, job.resumeAt() - System.currentTimeMillis()));
+        PendingIntent open = open();
+        if (open != null) builder.setContentIntent(open);
+        manager().notify(ALERT_NOTIFICATION, builder.build());
+        if (NewXUtils.findUsableActivity(null) != null) NewXInAppNotification.show(title + ". " + text);
     }
 
     private Notification.Action action(String title, String action, CaptureJob job) {
@@ -525,6 +643,8 @@ public final class CaptureService extends Service {
 
     private void result(CaptureJob job) {
         if (job.state().equals(CaptureJob.CANCELLED)) return;
+        JSONObject check = job.data.optJSONObject("check");
+        if (check != null && check.optBoolean("stopped")) return;
         boolean done = job.state().equals(CaptureJob.DONE);
         message((done ? "Captured @" : "Stopped: @") + job.screenName(), job.status(CaptureService::clock));
     }

@@ -11,7 +11,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,6 +27,7 @@ final class XParser {
     static final String KIND_OTHER = "other";
 
     private static final Pattern SIZE = Pattern.compile("/(\\d{2,5})x(\\d{2,5})/");
+    private static final Pattern REPOSTED = Pattern.compile("RT @(\\w{1,20}): (.*)", Pattern.DOTALL);
     private static final long SNOWFLAKE_EPOCH = 1288834974657L;
 
     private XParser() {
@@ -32,6 +35,8 @@ final class XParser {
 
     static final class Page {
         final List<JSONObject> posts = new ArrayList<>();
+        /** Posts X mentions without showing them, by their number, with what X says about them. */
+        final Map<String, String> hidden = new LinkedHashMap<>();
         String cursor;
         boolean hasTimeline;
         boolean ended;
@@ -39,8 +44,16 @@ final class XParser {
         String error;
         boolean rateLimited;
         boolean signInRefused;
+        /** X does not show this profile: suspended, deleted, or it blocks the user. */
+        boolean unavailable;
         /** The author as last seen in the page. */
         JSONObject author;
+        /** How X answered, for the log. */
+        String note = "";
+
+        boolean nothing() {
+            return posts.isEmpty() && hidden.isEmpty();
+        }
     }
 
     static Page parse(String body, String userId) throws JSONException {
@@ -62,7 +75,17 @@ final class XParser {
             }
             page.error = text.toString();
         }
-        JSONArray instructions = findInstructions(root.optJSONObject("data"), 0);
+        JSONObject data = root.optJSONObject("data");
+        JSONArray numbers = data == null ? null : data.optJSONArray("tweet_results_by_rest_ids");
+        if (numbers != null) {
+            page.hasTimeline = true;
+            page.ended = true;
+            for (int i = 0; i < numbers.length(); i++) result(numbers.optJSONObject(i), page, userId);
+            return page;
+        }
+        JSONObject profile = child(data, "user_result", "result");
+        if (profile != null && profile.optString("__typename").equals("UserUnavailable")) page.unavailable = true;
+        JSONArray instructions = findInstructions(data, 0);
         if (instructions == null) return page;
         page.hasTimeline = true;
         for (int i = 0; i < instructions.length(); i++) {
@@ -137,18 +160,37 @@ final class XParser {
         JSONObject content = item == null ? null : item.optJSONObject("content");
         if (content == null || cursor(content, page)) return;
         JSONObject results = content.optJSONObject("tweet_results");
-        if (results == null || content.optJSONObject("promoted_metadata") != null) return;
-        JSONObject tweet = unwrap(results.optJSONObject("result"));
-        if (tweet == null) return;
+        if (content.optJSONObject("promoted_metadata") == null) result(results, page, userId);
+    }
+
+    private static void result(JSONObject results, Page page, String userId) {
+        if (results == null) return;
+        JSONObject source = results.optJSONObject("result");
+        JSONObject tweet = unwrap(source);
+        String id = tweet == null ? results.optString("rest_id") : tweet.optString("rest_id");
         try {
-            JSONObject post = post(tweet, userId);
-            if (post == null) return;
+            JSONObject post = tweet == null ? null : post(tweet, userId);
+            if (post == null) {
+                if (!id.isEmpty()) page.hidden.put(id, reason(source));
+                return;
+            }
+            // Posts for paying followers only come with the start of their text.
+            if (source.optString("__typename").equals("TweetPreviewDisplay")) post.put("preview", true);
             page.posts.add(post);
             JSONObject author = user(tweet);
             if (author != null && userId.equals(author.optString("id"))) page.author = author;
         } catch (JSONException | RuntimeException ex) {
-            CaptureLog.e("PARSE", "Post skipped: " + tweet.optString("rest_id"), ex);
+            page.hidden.put(id, "");
+            CaptureLog.e("PARSE", "Post skipped: " + id, ex);
         }
+    }
+
+    /** Why X does not show a post, in the words of X, or an empty text. */
+    private static String reason(JSONObject result) {
+        if (result == null) return "";
+        String text = childText(result, "tombstone", "text", "text");
+        if (text.isEmpty()) text = result.optString("message");
+        return text.replaceFirst("\\s*Learn more\\.?$", "").trim();
     }
 
     private static JSONObject unwrap(JSONObject result) {
@@ -166,14 +208,17 @@ final class XParser {
 
         JSONObject legacy = tweet.optJSONObject("legacy");
         JSONObject reposted = legacy == null ? null : legacy.optJSONObject("repostedStatusResults");
-        JSONObject original = reposted == null ? null : unwrap(reposted.optJSONObject("result"));
-        if (original != null) {
-            JSONObject post = post(original, "");
-            if (post == null) return null;
+        if (reposted != null && reposted.length() > 0) {
+            JSONObject original = unwrap(reposted.optJSONObject("result"));
+            JSONObject post = original == null ? null : post(original, "");
+            if (post == null) {
+                post = goneRepost(tweet, reposted);
+            } else {
+                post.put("oid", original.optString("rest_id"));
+                post.put("ot", created(original));
+            }
             post.put("id", id);
-            post.put("oid", original.optString("rest_id"));
             post.put("t", created(tweet));
-            post.put("ot", created(original));
             post.put("kind", own ? KIND_REPOST : KIND_OTHER);
             return post;
         }
@@ -182,8 +227,7 @@ final class XParser {
         post.put("id", id);
         post.put("t", created(tweet));
         post.put("u", author);
-        JSONObject details = tweet.optJSONObject("details");
-        String text = details == null ? tweet.optString("text") : details.optString("full_text");
+        String text = fullText(tweet);
         JSONArray urls = tweet.optJSONArray("url_entities");
         JSONObject note = child(tweet, "note_tweet", "note_tweet_results", "result");
         if (note != null && !note.optString("text").isEmpty()) {
@@ -197,7 +241,7 @@ final class XParser {
             if (!link.isEmpty()) text = text.replace(link, "");
             media.getJSONObject(i).remove("link");
         }
-        post.put("text", text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim());
+        post.put("text", clean(text));
         JSONArray links = new JSONArray();
         if (urls != null) {
             for (int i = 0; i < urls.length(); i++) {
@@ -245,6 +289,28 @@ final class XParser {
         return post;
     }
 
+    /** A repost whose original is deleted or locked. X still gives the start of its text. */
+    private static JSONObject goneRepost(JSONObject tweet, JSONObject reposted) throws JSONException {
+        String text = fullText(tweet);
+        Matcher match = REPOSTED.matcher(text);
+        String author = match.matches() ? match.group(1) : "";
+        String reason = reason(reposted.optJSONObject("result"));
+        JSONObject post = new JSONObject().put("u", new JSONObject().put("sn", author).put("n", author.isEmpty() ? "Unknown" : author))
+                .put("text", clean(match.matches() ? match.group(2) : text)).put("n", new JSONObject())
+                .put("gone", reason.isEmpty() ? "X no longer shows this post" : reason);
+        if (!reposted.optString("rest_id").isEmpty()) post.put("oid", reposted.optString("rest_id"));
+        return post;
+    }
+
+    private static String fullText(JSONObject tweet) {
+        JSONObject details = tweet.optJSONObject("details");
+        return details == null ? tweet.optString("text") : details.optString("full_text");
+    }
+
+    private static String clean(String text) {
+        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim();
+    }
+
     private static JSONObject user(JSONObject tweet) {
         JSONObject user = child(tweet, "core", "user_results", "result");
         JSONObject core = user == null ? null : user.optJSONObject("core");
@@ -261,6 +327,8 @@ final class XParser {
             if (relations != null) {
                 result.put("followers", relations.optLong("followers")).put("following", relations.optLong("following"));
             }
+            JSONObject counts = user.optJSONObject("tweet_counts");
+            if (counts != null && counts.optLong("tweets") > 0) result.put("posts", counts.optLong("tweets"));
             JSONObject verification = user.optJSONObject("verification");
             if (verification != null) {
                 result.put("verified", verification.optBoolean("is_blue_verified") || verification.optBoolean("verified"));

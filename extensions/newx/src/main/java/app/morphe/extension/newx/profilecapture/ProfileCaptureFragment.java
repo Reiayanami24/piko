@@ -118,7 +118,7 @@ public final class ProfileCaptureFragment extends CustomScreenFragment implement
         options.addView(numbers("Auto-resume after a pause", CapturePrefs.AUTO_RESUME, 15, CaptureUi.RESUME_MINUTES, CaptureUi::minutesLabel));
         options.addView(CaptureUi.toggle(activity, "Include reposts", null, CapturePrefs.REPOSTS, true, null));
         options.addView(CaptureUi.toggle(activity, "Include posts being replied to", null, CapturePrefs.PARENTS, true, null));
-        options.addView(CaptureUi.toggle(activity, "Search for older posts", "When the profile itself has no more", CapturePrefs.OLDER, true, null));
+        options.addView(CaptureUi.toggle(activity, "Check for missed posts", "After a download and with Get new posts. It finds older posts too", CapturePrefs.OLDER, true, null));
 
         content.addView(CaptureUi.header(activity, "Logging"));
         content.addView(CaptureUi.toggle(activity, "Enable logging", "Also records crashes of X. Never your sign-in or the text of posts",

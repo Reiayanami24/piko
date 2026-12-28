@@ -15,7 +15,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
@@ -127,6 +130,23 @@ public final class CaptureViewerActivity extends Activity {
         }
         CaptureLog.i("VIEWER", "Opening @" + job.screenName());
         web.loadUrl(ORIGIN + "index.html");
+    }
+
+    @SuppressWarnings("deprecation")
+    private void fullscreen(boolean on, boolean video) {
+        if (isFinishing()) return;
+        if (video) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars == null) return;
+            bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            if (on) bars.hide(WindowInsets.Type.systemBars());
+            else bars.show(WindowInsets.Type.systemBars());
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(on ? View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY : View.SYSTEM_UI_FLAG_VISIBLE);
+        }
     }
 
     /** Writes a problem once per opened page. */
@@ -342,6 +362,12 @@ public final class CaptureViewerActivity extends Activity {
         @JavascriptInterface
         public void ready(int posts, int milliseconds) {
             CaptureLog.i("VIEWER", "Page shown with " + posts + " posts after " + milliseconds + " ms");
+        }
+
+        /** Hides the bars of Android while a picture or video fills the screen. The screen stays on during a video. */
+        @JavascriptInterface
+        public void fullscreen(boolean on, boolean video) {
+            Utils.runOnMainThread(() -> CaptureViewerActivity.this.fullscreen(on, video));
         }
 
         /** Copies one file of the archive to the Download folder. */

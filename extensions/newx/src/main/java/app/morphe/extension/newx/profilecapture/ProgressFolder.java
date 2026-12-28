@@ -51,6 +51,7 @@ final class ProgressFolder {
     private static final String PROGRESS = "progress.json";
     private static final String POSTS = "posts.jsonl";
     private static final String FILES = "media.jsonl";
+    private static final String HIDDEN = "hidden.jsonl";
     private static final String READABLE = "progress.txt";
     private static final String URIS = "progress_uris";
     private static final long INTERVAL_MS = 5_000;
@@ -78,7 +79,7 @@ final class ProgressFolder {
         Context context = CaptureLog.context();
         if (context == null) return;
         WORKER.execute(() -> {
-            for (String name : new String[]{PROGRESS, POSTS, FILES, READABLE}) {
+            for (String name : new String[]{PROGRESS, POSTS, FILES, HIDDEN, READABLE}) {
                 try {
                     Uri uri = saved(context, job, name);
                     remember(context, job, name, null);
@@ -123,11 +124,12 @@ final class ProgressFolder {
             }
             append(context, job, POSTS);
             append(context, job, FILES);
+            append(context, job, HIDDEN);
             replace(context, job, PROGRESS, progress);
             replace(context, job, READABLE, ("Profile capture of @" + job.screenName() + "\n" + job.status(CaptureService::clock)
                     + "\nPosts: " + job.count("kept") + "\nFiles: " + job.count("files_done") + " of " + job.count("files")
                     + "\nUpdated: " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())
-                    + "\n\nprogress.json, posts.jsonl and media.jsonl are what is needed to continue. media.jsonl lists every saved file.\n")
+                    + "\n\nThe other files are what is needed to continue. media.jsonl lists every saved file.\n")
                     .getBytes(StandardCharsets.UTF_8));
             if (FAILED.remove(job.userId())) CaptureLog.i("SAVE", "Progress is written to " + FOLDER + " again");
         } catch (IOException | RuntimeException ex) {
@@ -291,7 +293,7 @@ final class ProgressFolder {
             if (current != null && current.data.optLong("updated") >= found.getValue().optLong("updated")) continue;
             File directory = new File(CaptureJob.root(context), id);
             if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create " + directory);
-            for (String name : new String[]{POSTS, FILES}) {
+            for (String name : new String[]{POSTS, FILES, HIDDEN}) {
                 String source = path.replaceFirst("progress([^/]*)\\.json$", name.replace(".jsonl", "") + "$1.jsonl");
                 if (tree.size(source) < 0) source = path.substring(0, path.lastIndexOf('/') + 1) + name;
                 File target = new File(directory, name);
