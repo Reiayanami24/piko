@@ -139,7 +139,6 @@ val profileCapturePatch =
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
-        category("NewX patches")
         dependsOn(newXExtensionPatch, profileCaptureManifestPatch)
 
         newXCustomScreen(

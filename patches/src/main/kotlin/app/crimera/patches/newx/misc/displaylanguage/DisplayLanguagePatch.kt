@@ -25,6 +25,7 @@ import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.getReference
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val EXTENSION_DESCRIPTOR = "Lapp/morphe/extension/newx/misc/DisplayLanguage;"
@@ -99,7 +100,6 @@ val displayLanguagePatch =
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
-        category("NewX patches")
         dependsOn(newXExtensionPatch)
 
         newXSingleChoice(
@@ -125,8 +125,19 @@ val displayLanguagePatch =
 
         execute {
             // Stop Compose text fields from hinting the keyboard with the app locale.
-            ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty().forEach { match ->
-                match.method.replaceInstruction(match.instructionMatches.first().index, "nop")
+            // The same method clears the hint first and sets the real one later, so every write is removed.
+            val hints = ComposeImeHintLocalesFingerprint.matchAllOrNull().orEmpty()
+            if (hints.isEmpty()) throw PatchException("NewX keyboard language hint not found")
+            hints.forEach { match ->
+                val writes =
+                    match.method.instructions.toList().withIndex().filter { (_, instruction) ->
+                        instruction.opcode == Opcode.IPUT_OBJECT &&
+                            instruction.getReference<FieldReference>()?.let {
+                                it.definingClass == "Landroid/view/inputmethod/EditorInfo;" && it.name == "hintLocales"
+                            } == true
+                    }
+                // An instruction of the same length, so nothing else moves.
+                writes.forEach { (index, _) -> match.method.replaceInstruction(index, "nop") }
             }
 
             // Stop X from registering its language with Android's per-app language on startup.

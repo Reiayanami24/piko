@@ -31,6 +31,8 @@ private const val EXTENSION_DESCRIPTOR = "Lapp/morphe/extension/newx/misc/Compac
 
 private const val ASPECT_SOURCE_CLASS = "Lcom/x/models/media/b;"
 private const val ASPECT_SOURCE_NAME = "a"
+private const val MEDIA_MODELS = "Lcom/x/models/media/"
+private const val MODIFIER = "Landroidx/compose/ui/Modifier;"
 
 /**
  * Caps how tall New X renders timeline media (images, GIFs, videos).
@@ -90,7 +92,6 @@ val compactTimelineMediaPatch =
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
-        category("NewX patches")
         dependsOn(newXExtensionPatch)
 
         newXSingleChoice(
@@ -141,6 +142,11 @@ private fun clampInlineMediaAspectReads() {
         if (INLINE_MEDIA_PACKAGES.none { type.startsWith(it) }) return@forEach
         // Don't double-clamp the inline resolver's reads (handled at its Pair).
         if (type == resolverType && match.method.name == resolverName) return@forEach
+
+        // The picture shown until a video plays. The full-screen player uses it too, where it must keep
+        // the real shape of the video. R8 moves it in and out of the packages above.
+        val parameters = match.method.parameterTypes.map(CharSequence::toString)
+        if (parameters.take(2).let { it.size == 2 && it[0].startsWith(MEDIA_MODELS) && it[1] == MODIFIER }) return@forEach
 
         val method = match.method
         val instructions = method.instructions.toList()
