@@ -43,12 +43,21 @@ private const val EXTENSION_DESCRIPTOR = "Lapp/morphe/extension/newx/profile/Pro
 private object ProfileTabsFingerprint : Fingerprint(
     returnType = "Ljava/lang/Object;",
     // Identified by the tab list being built with listOfNotNull and the navigation-route -> tab-type
-    // mapper (com.x.profile.c.b). This pair matches com.x.profile.o.emit exactly once and avoids the
+    // mapper. This pair matches com.x.profile.o.emit exactly once and avoids the
     // obfuscated navigation-route class name, which R8 reshuffles between app versions.
     filters = listOf(
         methodCall(definingClass = "Lkotlin/collections/CollectionsKt;", name = "listOfNotNull"),
-        methodCall(definingClass = "Lcom/x/profile/c;", name = "b"),
     ),
+    // R8 moves the mapper into unrelated classes, so it is found by its types.
+    custom = { method, _ ->
+        method.implementation?.instructions?.any { instruction ->
+            instruction.opcode == Opcode.INVOKE_STATIC &&
+                instruction.getReference<MethodReference>()?.let {
+                    it.returnType.startsWith("Lcom/x/profile/") && it.parameterTypes.size == 1 &&
+                        it.parameterTypes[0].startsWith("Lcom/x/navigation/")
+                } == true
+        } == true
+    },
 )
 
 @Suppress("unused")

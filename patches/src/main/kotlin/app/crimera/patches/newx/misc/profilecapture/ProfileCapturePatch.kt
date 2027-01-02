@@ -8,7 +8,7 @@ package app.crimera.patches.newx.misc.profilecapture
 
 import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
-import app.crimera.patches.newx.models.fieldForOutlinedToStringField
+import app.crimera.patches.newx.models.fieldForToStringName
 import app.crimera.patches.newx.models.requireBridge
 import app.crimera.patches.newx.models.toStringModelFingerprint
 import app.crimera.patches.newx.settings.Categories
@@ -226,13 +226,13 @@ private fun addProfileButton() {
 
     val item = model("ProfileMenuItem", "text", "icon", "clickEvent")
     val itemType = item.originalClassDef.type
-    val iconType = item.originalMethod.fieldForOutlinedToStringField("icon").type
-    val eventType = item.originalMethod.fieldForOutlinedToStringField("clickEvent").type
+    val iconType = item.originalMethod.fieldForToStringName("icon").type
+    val eventType = item.originalMethod.fieldForToStringName("clickEvent").type
 
     val header = model("ProfileHeaderButtonSpec", "additionalSmallActionButtons")
     val menu = model("ProfileMenuItems", "shareItem", "overflowItems")
-    val listType = header.originalMethod.fieldForOutlinedToStringField("additionalSmallActionButtons").type
-    if (menu.originalMethod.fieldForOutlinedToStringField("overflowItems").type != listType) {
+    val listType = header.originalMethod.fieldForToStringName("additionalSmallActionButtons").type
+    if (menu.originalMethod.fieldForToStringName("overflowItems").type != listType) {
         throw PatchException("NewX profile button lists have different types")
     }
     mutableClassDefBy(header.originalClassDef.type).hookListParameter(listType, "headerButtons")
@@ -252,14 +252,17 @@ private fun addProfileButton() {
             "NewX ProfileMenuItem constructor",
             item.originalClassDef.methods.filter { method ->
                 val types = method.parameterTypes.map(CharSequence::toString)
-                method.name == "<init>" && types.size == 6 && types[0] == STRING_DESCRIPTOR && types[1] == iconType &&
-                    types[2] == eventType && types[5] == "I"
+                method.name == "<init>" && types.take(3) == listOf(STRING_DESCRIPTOR, iconType, eventType) &&
+                    (types.size == 4 || types.size == 6 && types[5] == "I")
             },
         )
+    // Until 12.53 there were two optional values, and a last number that says which of them are left out.
+    // Since 12.54 only the color is left, and it may be missing.
+    val last = constructor.parameterTypes.size
+    val optional = if (last == 6) "const/4 v5, 0x0\nconst/16 v6, 0x18" else ""
     val icon = resolveNewXIconField(iconType, "ic_vector_incoming_stroke", "profile download")
     button.replaceBody(
         "createItem", "$STRING_DESCRIPTOR$OBJECT_DESCRIPTOR", OBJECT_DESCRIPTOR,
-        // The last number says which of the optional values, here the color and the impression event, are left out.
         """
             new-instance v0, $itemType
             move-object v1, p0
@@ -267,9 +270,8 @@ private fun addProfileButton() {
             move-object v3, p1
             check-cast v3, $eventType
             const/4 v4, 0x0
-            const/4 v5, 0x0
-            const/16 v6, 0x18
-            invoke-direct/range { v0 .. v6 }, $itemType-><init>(${constructor.parameterTypes.joinToString("")})V
+            $optional
+            invoke-direct/range { v0 .. v$last }, $itemType-><init>(${constructor.parameterTypes.joinToString("")})V
             return-object v0
         """,
         locals = 7,

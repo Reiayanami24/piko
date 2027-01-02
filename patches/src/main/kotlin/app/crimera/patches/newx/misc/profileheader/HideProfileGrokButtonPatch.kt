@@ -8,7 +8,7 @@ package app.crimera.patches.newx.misc.profileheader
 
 import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.models.clearFieldsInConstructorWhenEnabled
-import app.crimera.patches.newx.models.fieldForOutlinedToStringField
+import app.crimera.patches.newx.models.fieldForToStringName
 import app.crimera.patches.newx.models.toStringModelFingerprint
 import app.crimera.patches.newx.settings.Categories
 import app.crimera.patches.newx.settings.newXToggle
@@ -32,7 +32,6 @@ val newXHideProfileGrokButtonPatch =
     ) {
         unsupportedOnMount()
         compatibleWith(COMPATIBILITY_NEW_X)
-        category("NewX patches")
 
         val hideProfileGrokButton =
             newXToggle(
@@ -50,7 +49,7 @@ val newXHideProfileGrokButtonPatch =
                     profileMenuItemsToStringFingerprint.matchAllOrNull().orEmpty(),
                 ) { it.originalClassDef.type }
             val askGrokItemField =
-                menuItemsMatch.originalMethod.fieldForOutlinedToStringField(ASK_GROK_ITEM_FIELD)
+                menuItemsMatch.originalMethod.fieldForToStringName(ASK_GROK_ITEM_FIELD)
             mutableClassDefBy(menuItemsMatch.originalClassDef.type).clearFieldsInConstructorWhenEnabled(
                 settingId = hideProfileGrokButton.id,
                 fields = listOf(askGrokItemField),
